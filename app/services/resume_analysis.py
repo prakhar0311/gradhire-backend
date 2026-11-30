@@ -57,10 +57,16 @@ W_RUBRIC = 15
 
 
 class AnalysisError(Exception):
-    """The analysis couldn't be produced reliably; shown as an error with Retry."""
+    """The analysis couldn't be produced reliably; shown as an error with Retry.
+    `code` marks errors the app handles differently (retrying won't help)."""
 
-    def __init__(self, message: str):
+    def __init__(self, message: str, code: str = None):
         self.message = message
+        self.code = code
+
+
+# The posting has nothing to tailor to; the app asks for the requirements
+JOB_REQUIREMENTS_MISSING = "job_requirements_missing"
 
 
 # =====================================================
@@ -408,9 +414,13 @@ def read_job_keywords(job_text: str) -> List[dict]:
             "quote": _sentence_containing(job_text, alias),
         }
 
-    # Other requirement phrases, copied from the posting by the AI
+    # Other requirement phrases, copied from the posting by the AI (a
+    # passing failure is retried once, so it isn't read as "no requirements")
     try:
-        parsed = _chat_json(KEYWORDS_PROMPT, f"Job description:\n{job_text[:MAX_JOB_CHARS]}", 700)
+        try:
+            parsed = _chat_json(KEYWORDS_PROMPT, f"Job description:\n{job_text[:MAX_JOB_CHARS]}", 700)
+        except Exception:
+            parsed = _chat_json(KEYWORDS_PROMPT, f"Job description:\n{job_text[:MAX_JOB_CHARS]}", 700)
         for entry in parsed.get("keywords") or []:
             if not isinstance(entry, dict):
                 continue
@@ -438,7 +448,8 @@ def read_job_keywords(job_text: str) -> List[dict]:
 
     result = sorted(keywords.values(), key=lambda k: (not k["required"],))[:MAX_KEYWORDS]
     if not result:
-        raise AnalysisError("We couldn't find specific requirements in this job description.")
+        raise AnalysisError("This job's summary doesn't list its requirements, so there's nothing specific to "
+                            "tailor your resume to.", JOB_REQUIREMENTS_MISSING)
 
     _cache_set(key, result, 6 * 3600)
     return result
@@ -945,7 +956,7 @@ def analyze(resume_text: str, job_text: str, structure: Optional[dict] = None) -
     if len(resume_text) < 100:
         raise AnalysisError("Your resume text is too short to analyse. Upload it again.")
     if len(job_text) < 60:
-        raise AnalysisError("This job's description is too short to tailor your resume to.")
+        raise AnalysisError("This job's description is too short to tailor your resume to.", JOB_REQUIREMENTS_MISSING)
 
     key = "analysis:" + content_hash(ANALYSIS_VERSION, resume_text, job_text)  # both already stripped
     cached = _cache_get(key)

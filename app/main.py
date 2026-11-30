@@ -973,7 +973,8 @@ def _account_context(request: Request, body: AnalyzeRequest):
 
 def _analysis_error(e: Exception):
     if isinstance(e, resume_analysis.AnalysisError):
-        return HTTPException(422, e.message)
+        headers = {"X-Error-Code": e.code} if e.code else None
+        return HTTPException(422, e.message, headers=headers)
     logging.error(f"Resume analysis failed: {type(e).__name__}")
     return HTTPException(500, "Resume analysis failed. Please try again.")
 
