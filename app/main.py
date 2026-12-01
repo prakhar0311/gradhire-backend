@@ -42,11 +42,12 @@ from app.services.jobs import (
 from app.services.domain_classifier import generate_job_query
 from app.services.resume_pdf import render_resume, fit_resume, RenderError
 from fastapi.responses import Response, JSONResponse
-from app.services.supabase_client import check_connection
+from app.services.supabase_client import check_connection, get_supabase
 from app.services.account import delete_account, verify_user, AccountError
 from app.services.job_store import save_served_jobs, ensure_job, JobStoreError
 from app.services.match_store import save_matches, load_resume_for_matching, MatchStoreError
-from app.services import resume_analysis, analysis_store
+from app.services import resume_analysis, analysis_store, subscriptions
+from app.services.subscriptions import SubscriptionError
 
 
 # =====================================================
@@ -83,6 +84,18 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan
 )
+
+
+@app.exception_handler(SubscriptionError)
+async def subscription_error_handler(request: Request, e: SubscriptionError):
+    # The code is in X-Error-Code (like other coded errors) and the body,
+    # with the details the app shows (limit, used, max, resets_at)
+    headers = {"X-Error-Code": e.code} if e.code else None
+    content = {"detail": e.message}
+    if e.code:
+        content["code"] = e.code
+    content.update(e.extra)
+    return JSONResponse(status_code=e.status_code, content=content, headers=headers)
 
 # =====================================================
 # REQUEST SIZE LIMIT
@@ -164,7 +177,9 @@ ALLOWED_MAX_DAYS = {1, 3, 7, 30}
 # =====================================================
 
 AI_PER_MINUTE = 5          # Optimizations per signed-in user per minute
-AI_PER_DAY = 30            # Optimizations per signed-in user per day
+# Signed-in users' real limit is their plan's monthly allowance
+# (public.resume_limits); this only stops a runaway client
+AI_PER_DAY = 100           # Optimizations per signed-in user per day
 # Guests are counted per IP. Students often share one (campus Wi-Fi), so
 # the IP limits are higher than one person's.
 AI_PER_IP_MINUTE = 15
@@ -178,6 +193,8 @@ MATCH_PER_DAY = 60
 SCORE_PER_MINUTE = 20
 SCORE_PER_DAY = 300
 SCORE_GLOBAL_PER_DAY = 5000
+# "Do you have these skills?" re-scoring (premium; not counted monthly)
+CONFIRM_PER_DAY = 40
 
 MINUTE = 60
 HOUR = 60 * 60
@@ -344,6 +361,11 @@ class AnalyzeRequest(BaseModel):
     # Signed-in users: the saved resume and the job, so the result is stored
     resume_id: Optional[str] = Field(None, max_length=36)
     job_id: Optional[str] = Field(None, max_length=36)
+
+
+class ConfirmSkillsRequest(AnalyzeRequest):
+    # [{"name": "Docker", "item": {"section": "projects", "index": 0}}]; item optional
+    confirmed: List[dict] = Field(..., min_length=1, max_length=10)
 
 
 class ResumeMatchRequest(BaseModel):
@@ -993,9 +1015,13 @@ async def resume_analysis_endpoint(request: Request, body: AnalyzeRequest, backg
             return {"analysis": {k: stored[k] for k in ("version", "keywords", "missing_skills", "score_before")},
                     "result": stored}
 
+    user_id, charged_month = None, None
     if not resume_analysis.is_cached("analysis", body.resume_text, body.job_description):
         # One optimization is charged once: here, not again for the rewrite
-        enforce_ai_limits(request, context[0] if context else await run_in_threadpool(verified_user_id, request))
+        user_id = context[0] if context else await run_in_threadpool(verified_user_id, request)
+        enforce_ai_limits(request, user_id)
+        if user_id:
+            charged_month = await run_in_threadpool(subscriptions.consume_optimization, user_id)
 
     stored_structure = await run_in_threadpool(_stored_structure, context, body)
     try:
@@ -1003,6 +1029,9 @@ async def resume_analysis_endpoint(request: Request, body: AnalyzeRequest, backg
             resume_analysis.analyze, body.resume_text, body.job_description, stored_structure
         )
     except Exception as e:
+        if user_id:
+            # Nothing was delivered, so it doesn't count
+            await run_in_threadpool(subscriptions.refund_optimization, user_id, charged_month)
         raise _analysis_error(e)
 
     _save_structure_later(background_tasks, context, body, analysis.get("_structure"), stored_structure)
@@ -1023,14 +1052,70 @@ async def resume_optimize_v2(request: Request, body: AnalyzeRequest, background_
             return stored
 
     # Charged in /resume/analysis; only a direct call (no analysis yet) counts here
+    user_id, charged_month = None, None
     if not resume_analysis.is_cached("optimized", body.resume_text, body.job_description) \
             and not resume_analysis.is_cached("analysis", body.resume_text, body.job_description):
-        enforce_ai_limits(request, context[0] if context else await run_in_threadpool(verified_user_id, request))
+        user_id = context[0] if context else await run_in_threadpool(verified_user_id, request)
+        enforce_ai_limits(request, user_id)
+        if user_id:
+            charged_month = await run_in_threadpool(subscriptions.consume_optimization, user_id)
 
     stored_structure = await run_in_threadpool(_stored_structure, context, body)
     try:
         result = await run_in_threadpool(
             resume_analysis.optimize, body.resume_text, body.job_description, stored_structure
+        )
+    except Exception as e:
+        if user_id:
+            await run_in_threadpool(subscriptions.refund_optimization, user_id, charged_month)
+        raise _analysis_error(e)
+
+    public = resume_analysis.public_result(result)
+    if context:
+        background_tasks.add_task(
+            analysis_store.save, context[0], body.resume_id, body.job_id,
+            context[1], context[2], resume_analysis.ANALYSIS_VERSION, public
+        )
+
+    return public
+
+
+# "Do you have these skills?" (Premium): adds only what the user confirmed,
+# re-scores the same way, and replaces the stored result for this
+# (resume, job). Not counted toward the monthly optimizations; it has its
+# own daily limit.
+@app.post("/resume/confirm-skills", dependencies=[Depends(enforce_general_limits)])
+async def resume_confirm_skills(request: Request, body: ConfirmSkillsRequest, background_tasks: BackgroundTasks):
+
+    context = await run_in_threadpool(_account_context, request, body)
+    user_id = context[0] if context else await run_in_threadpool(verified_user_id, request)
+    await run_in_threadpool(subscriptions.require_premium, user_id, "skills_checklist")
+
+    limiter.check([
+        (f"ai-min:user:{user_id}", AI_PER_MINUTE, MINUTE,
+         "Too many requests. Please wait a minute and try again."),
+        (f"confirm-day:user:{user_id}", CONFIRM_PER_DAY, DAY,
+         "You've updated skills a lot today. Please try again tomorrow."),
+        ("ai-global-day", AI_GLOBAL_PER_DAY, DAY,
+         "AI optimization is busy right now. Please try again later."),
+    ])
+
+    confirmed = []
+    for entry in body.confirmed:
+        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+            raise HTTPException(422, "Invalid skills.")
+        item = entry.get("item") if isinstance(entry.get("item"), dict) else None
+        if item is not None:
+            try:
+                item = {"section": str(item.get("section")), "index": int(item.get("index"))}
+            except (TypeError, ValueError):
+                item = None
+        confirmed.append({"name": entry["name"][:40], "item": item})
+
+    stored_structure = await run_in_threadpool(_stored_structure, context, body)
+    try:
+        result = await run_in_threadpool(
+            resume_analysis.confirm_skills, body.resume_text, body.job_description, confirmed, stored_structure
         )
     except Exception as e:
         raise _analysis_error(e)
@@ -1041,7 +1126,6 @@ async def resume_optimize_v2(request: Request, body: AnalyzeRequest, background_
             analysis_store.save, context[0], body.resume_id, body.job_id,
             context[1], context[2], resume_analysis.ANALYSIS_VERSION, public
         )
-
     return public
 
 
@@ -1194,6 +1278,10 @@ async def render_resume_endpoint(request: Request, body: RenderRequest):
 
     include = body.include
     if include is not None:
+        # "Edit what's included" is a Premium feature
+        await run_in_threadpool(
+            subscriptions.require_premium, await run_in_threadpool(verified_user_id, request), "edit_included"
+        )
         try:
             include = {
                 "experience": [int(i) for i in include.get("experience", [])][:20],
@@ -1224,3 +1312,90 @@ async def render_resume_endpoint(request: Request, body: RenderRequest):
             logging.warning(f"Scoring the chosen PDF failed: {type(e).__name__}")
 
     return _pdf_response(pdf_bytes, report, score)
+
+# =====================================================
+# SUBSCRIPTIONS (plans, usage, RevenueCat)
+# =====================================================
+# The app reads its plan, limits and usage here instead of hardcoding
+# numbers. Without a token it gets the limits only (guests).
+
+def _signed_in_user(request: Request) -> str:
+    user_id = verified_user_id(request)
+    if not user_id:
+        raise HTTPException(401, "Please sign in.")
+    return user_id
+
+
+@app.get("/subscription/status", dependencies=[Depends(enforce_general_limits)])
+async def subscription_status(request: Request):
+    user_id = await run_in_threadpool(verified_user_id, request)
+    if not user_id:
+        return await run_in_threadpool(subscriptions.guest_status)
+    return await run_in_threadpool(subscriptions.status, user_id)
+
+
+@app.post("/subscription/sync", dependencies=[Depends(enforce_general_limits)])
+async def subscription_sync(request: Request):
+    """Right after a purchase or restore, so the server knows at once
+    instead of waiting for the webhook."""
+    user_id = await run_in_threadpool(_signed_in_user, request)
+    try:
+        await run_in_threadpool(subscriptions.sync_user, user_id)
+    except SubscriptionError as e:
+        # The webhook will catch up; the app still gets the current status
+        logging.warning(f"Subscription sync failed: {e.status_code}")
+    return await run_in_threadpool(subscriptions.status, user_id)
+
+
+@app.post("/subscription/grace-notice-seen", dependencies=[Depends(enforce_general_limits)])
+async def subscription_grace_notice_seen(request: Request):
+    user_id = await run_in_threadpool(_signed_in_user, request)
+    await run_in_threadpool(subscriptions.mark_grace_notice_shown, user_id)
+    return {"ok": True}
+
+
+@app.post("/webhooks/revenuecat")
+async def revenuecat_webhook(request: Request):
+    # Checked before the body is parsed. 401 makes RevenueCat retry, so a
+    # misconfigured secret shows up in its dashboard instead of being lost.
+    if not subscriptions.webhook_authorized(request.headers.get("authorization")):
+        raise HTTPException(401, "Unauthorized")
+    try:
+        payload = await request.json()
+    except ValueError:
+        raise HTTPException(400, "Invalid JSON")
+    return await run_in_threadpool(subscriptions.handle_webhook, payload)
+
+
+# =====================================================
+# SKILL GAP INSIGHTS (Premium)
+# =====================================================
+# The skills most often missing across a resume's stored matches.
+
+SKILL_GAP_TOP = 5
+
+
+def _skill_gaps(user_id: str, resume_id: str) -> dict:
+    if not analysis_store.owns_resume(user_id, resume_id):
+        raise HTTPException(404, "Resume not found.")
+    client = get_supabase()
+    try:
+        rows = client.table("job_matches").select("missing_skills") \
+            .eq("resume_id", resume_id).order("match_score", desc=True).limit(50).execute().data or []
+    except Exception as e:
+        logging.warning(f"Skill gaps read failed: {type(e).__name__}")
+        raise HTTPException(503, "Couldn't load skill insights.")
+    counts: dict = {}
+    for row in rows:
+        names = {str(s).strip() for s in (row.get("missing_skills") or []) if isinstance(s, str) and s.strip()}
+        for name in names:
+            counts[name] = counts.get(name, 0) + 1
+    top = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:SKILL_GAP_TOP]
+    return {"matches": len(rows), "gaps": [{"skill": k, "count": v} for k, v in top]}
+
+
+@app.get("/insights/skill-gaps", dependencies=[Depends(enforce_general_limits)])
+async def skill_gap_insights(request: Request, resume_id: str = Query(..., max_length=36)):
+    user_id = await run_in_threadpool(_signed_in_user, request)
+    await run_in_threadpool(subscriptions.require_premium, user_id, "skill_gaps")
+    return await run_in_threadpool(_skill_gaps, user_id, resume_id)
