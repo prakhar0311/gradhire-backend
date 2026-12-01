@@ -168,9 +168,16 @@ def in_grace(row: Optional[dict], now: Optional[datetime] = None) -> bool:
     return ends is not None and ends > (now or _now())
 
 
+def grace_not_started(row: Optional[dict]) -> bool:
+    """An existing account that hasn't opened the Premium app version yet."""
+    return bool(row and row.get("grace_eligible") and not row.get("grace_started_at"))
+
+
 def plan_of(row: Optional[dict], now: Optional[datetime] = None) -> str:
     """The same rule as public.current_plan() in SQL."""
-    return "premium" if is_subscribed(row, now) or in_grace(row, now) else "free"
+    if is_subscribed(row, now) or in_grace(row, now) or grace_not_started(row):
+        return "premium"
+    return "free"
 
 
 def current_plan(user_id: str) -> str:

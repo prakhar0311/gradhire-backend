@@ -6,9 +6,14 @@
 -- editor) and the backend and the app follow, with no deploy or app update.
 --
 --   plan     max_originals  max_versions  optimizations  period
---   free     1              3             5              month
+--   free     3 (1 at release) 10 (3)      5              month
 --   premium  3              10            100 (fair use) month
 --   guest    0              0             1              session
+--
+-- The free saved-resume limits stay at today's 3/10 here, because the app
+-- version in the App Store reads them and can't offer Premium yet. The
+-- next migration (20261201000013_free_plan_limits.sql) lowers them to 1/3;
+-- push it when the Premium app version is released.
 --
 -- entitlements: who is premium. Written only by the backend, from the
 -- RevenueCat webhook and the app's post-purchase sync. Also holds the
@@ -34,7 +39,7 @@ alter table public.resume_limits
   add column show_unlimited boolean not null default false;
 
 update public.resume_limits
-set max_originals = 1, max_versions = 3, optimizations = 5, optimization_period = 'month', show_unlimited = false
+set optimizations = 5, optimization_period = 'month', show_unlimited = false
 where plan = 'free';
 
 insert into public.resume_limits (plan, max_originals, max_versions, optimizations, optimization_period, show_unlimited)
@@ -153,7 +158,10 @@ grant all on table public.revenuecat_events to service_role;
 -- Functions
 -- -----------------------------------------------------
 
--- 'premium' while a subscription or the grace period is active, else 'free'
+-- 'premium' while a subscription or the grace period is active, else 'free'.
+-- An existing account whose free week hasn't started yet (they haven't
+-- opened the Premium app version) also counts as premium, so nobody loses
+-- saved-resume room before they've even seen the update.
 create or replace function public.current_plan(p_user uuid)
 returns text
 language sql
@@ -168,6 +176,7 @@ as $$
       and (
         (e.is_premium and (e.expires_at is null or e.expires_at > now()))
         or (e.grace_ends_at is not null and e.grace_ends_at > now())
+        or (e.grace_eligible and e.grace_started_at is null)
       )
   ) then 'premium' else 'free' end;
 $$;

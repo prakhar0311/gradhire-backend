@@ -121,6 +121,10 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(plan_of({"is_premium": True, "expires_at": earlier()}), "free")
         self.assertEqual(plan_of({"is_premium": False, "grace_ends_at": later()}), "premium")
         self.assertEqual(plan_of({"is_premium": False, "grace_ends_at": earlier()}), "free")
+        # An existing account that hasn't opened the new app keeps Premium room
+        self.assertEqual(plan_of({"grace_eligible": True, "grace_started_at": None}), "premium")
+        self.assertEqual(plan_of({"grace_eligible": True, "grace_started_at": earlier(8),
+                                  "grace_ends_at": earlier(1)}), "free")
 
     def test_subscriber_mapping(self):
         subscriber = {
