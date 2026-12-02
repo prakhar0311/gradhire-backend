@@ -231,15 +231,17 @@ def mark_grace_notice_shown(user_id: str):
 # -----------------------------------------------------
 
 def usage_used(user_id: str) -> int:
+    """This month's optimizations. Raises SubscriptionError(503) if they
+    can't be read, so the app keeps its last count instead of showing 0."""
     client = get_supabase()
     if client is None:
-        return 0
+        raise SubscriptionError(503, "Subscriptions aren't available right now.")
     try:
         rows = client.table("monthly_usage").select("optimizations_used") \
             .eq("user_id", user_id).eq("month", usage_month()).limit(1).execute().data
     except Exception as e:
         logging.warning(f"Usage read failed: {type(e).__name__}")
-        return 0
+        raise SubscriptionError(503, "We couldn't check your plan. Please try again.")
     return int(rows[0]["optimizations_used"]) if rows else 0
 
 

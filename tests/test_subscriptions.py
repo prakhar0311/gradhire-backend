@@ -192,6 +192,19 @@ class UsageTests(unittest.TestCase):
         with mock.patch.object(subscriptions, "get_supabase", return_value=None):
             self.assertIsNone(subscriptions.consume_optimization(USER))
 
+    def test_status_errors_instead_of_showing_zero_used_when_usage_cant_be_read(self):
+        fake = FakeSupabase({"entitlements": []})
+        original = fake.table
+        def table(name):
+            if name == "monthly_usage":
+                raise ConnectionError("stale connection")
+            return original(name)
+        fake.table = table
+        with mock.patch.object(subscriptions, "get_supabase", return_value=fake):
+            with self.assertRaises(SubscriptionError) as raised:
+                subscriptions.status(USER)
+        self.assertEqual(raised.exception.status_code, 503)
+
 
 class GraceTests(unittest.TestCase):
 
