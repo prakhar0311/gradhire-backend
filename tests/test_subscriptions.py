@@ -188,6 +188,37 @@ class UsageTests(unittest.TestCase):
         self.assertIn("fair-use", raised.exception.message)
         self.assertEqual(fake.rpcs[0][1]["p_limit"], 100)
 
+    def test_premium_and_free_use_separate_counters(self):
+        fake = FakeSupabase({"entitlements": [{"user_id": USER, "is_premium": True, "expires_at": later()}]})
+        with mock.patch.object(subscriptions, "get_supabase", return_value=fake):
+            charge = subscriptions.consume_optimization(USER)
+        self.assertEqual(fake.rpcs[0], ("consume_plan_optimization", {"p_user": USER, "p_limit": 100, "p_premium": True}))
+        self.assertTrue(charge["premium"])
+
+        # Premium ended: 12 used on Premium, none on free → all 5 free left
+        fake = FakeSupabase({"entitlements": [{"user_id": USER, "is_premium": False}],
+                             "monthly_usage": [{"user_id": USER, "month": subscriptions.usage_month(),
+                                                "optimizations_used": 0, "premium_used": 12}]})
+        with mock.patch.object(subscriptions, "get_supabase", return_value=fake):
+            usage = subscriptions.status(USER)["usage"]
+        self.assertEqual((usage["optimizations_used"], usage["remaining"]), (0, 5))
+
+    def test_limit_error_says_which_limit_and_plan(self):
+        fake = FakeSupabase({"entitlements": [], "monthly_usage": [
+            {"user_id": USER, "month": subscriptions.usage_month(), "optimizations_used": 5, "premium_used": 40}]})
+        with mock.patch.object(subscriptions, "get_supabase", return_value=fake):
+            with self.assertRaises(SubscriptionError) as raised:
+                subscriptions.check_optimization_left(USER)
+        self.assertEqual(raised.exception.extra["limit"], "optimizations")
+        self.assertFalse(raised.exception.extra["is_premium"])
+
+    def test_refund_goes_back_to_the_plan_it_was_counted_on(self):
+        fake = FakeSupabase()
+        with mock.patch.object(subscriptions, "get_supabase", return_value=fake):
+            subscriptions.refund_optimization(USER, {"month": "2026-12-01", "premium": True})
+        self.assertEqual(fake.rpcs[0], ("refund_plan_optimization",
+                                        {"p_user": USER, "p_month": "2026-12-01", "p_premium": True}))
+
     def test_fails_open_when_the_database_is_down(self):
         with mock.patch.object(subscriptions, "get_supabase", return_value=None):
             self.assertIsNone(subscriptions.consume_optimization(USER))
@@ -306,6 +337,10 @@ class WebhookTests(unittest.TestCase):
 class EnforcementTests(unittest.TestCase):
     """Calls the API directly, as if the app's own checks were bypassed."""
 
+    def setUp(self):
+        # Each test starts with fresh rate limits
+        main.limiter = main.RateLimiter()
+
     def client(self):
         return TestClient(main.app)
 
@@ -314,7 +349,7 @@ class EnforcementTests(unittest.TestCase):
                                   {"limit": "optimizations", "used": 5, "max": 5, "resets_at": "2027-01-01T18:30:00Z"})
         with mock.patch.object(main, "verified_user_id", return_value=USER), \
              mock.patch.object(main.resume_analysis, "is_cached", return_value=False), \
-             mock.patch.object(main.subscriptions, "consume_optimization", side_effect=limit), \
+             mock.patch.object(main.subscriptions, "check_optimization_left", side_effect=limit), \
              mock.patch.object(main.resume_analysis, "analyze") as analyze:
             response = self.client().post("/resume/analysis", json=ANALYZE, headers={"Authorization": "Bearer x" * 4})
         self.assertEqual(response.status_code, 429)
@@ -332,15 +367,65 @@ class EnforcementTests(unittest.TestCase):
         self.assertEqual(response.status_code, 429)
         optimize.assert_not_called()
 
-    def test_failed_ai_call_is_refunded(self):
+    def test_analysis_only_checks_and_counts_nothing(self):
         with mock.patch.object(main, "verified_user_id", return_value=USER), \
              mock.patch.object(main.resume_analysis, "is_cached", return_value=False), \
-             mock.patch.object(main.subscriptions, "consume_optimization", return_value="2026-12-01"), \
+             mock.patch.object(main.subscriptions, "check_optimization_left") as check, \
+             mock.patch.object(main.subscriptions, "consume_optimization") as consume, \
+             mock.patch.object(main.resume_analysis, "analyze", return_value={"keywords": []}), \
+             mock.patch.object(main.resume_analysis, "public_analysis", return_value={}):
+            self.client().post("/resume/analysis", json=ANALYZE)
+        check.assert_called_once_with(USER)
+        consume.assert_not_called()
+
+    def test_failed_rewrite_is_refunded(self):
+        charge = {"month": "2026-12-01", "premium": False}
+        with mock.patch.object(main, "verified_user_id", return_value=USER), \
+             mock.patch.object(main.resume_analysis, "is_cached", return_value=False), \
+             mock.patch.object(main.subscriptions, "consume_optimization", return_value=charge), \
              mock.patch.object(main.subscriptions, "refund_optimization") as refund, \
-             mock.patch.object(main.resume_analysis, "analyze", side_effect=TimeoutError()):
-            response = self.client().post("/resume/analysis", json=ANALYZE)
+             mock.patch.object(main.resume_analysis, "optimize", side_effect=TimeoutError()):
+            response = self.client().post("/resume/optimize-v2", json=ANALYZE)
         self.assertEqual(response.status_code, 500)
-        refund.assert_called_once_with(USER, "2026-12-01")
+        refund.assert_called_once_with(USER, charge)
+
+    def test_cancelled_rewrite_is_refunded(self):
+        charge = {"month": "2026-12-01", "premium": True}
+        with mock.patch.object(main, "verified_user_id", return_value=USER), \
+             mock.patch.object(main.resume_analysis, "is_cached", return_value=False), \
+             mock.patch.object(main.subscriptions, "consume_optimization", return_value=charge), \
+             mock.patch.object(main.subscriptions, "refund_optimization") as refund, \
+             mock.patch.object(main.resume_analysis, "optimize", return_value={"score_after": {}}), \
+             mock.patch("starlette.requests.Request.is_disconnected", new=mock.AsyncMock(return_value=True)):
+            self.client().post("/resume/optimize-v2", json=ANALYZE)
+        refund.assert_called_once_with(USER, charge)
+
+    def test_redo_with_pasted_requirements_is_free_once(self):
+        pasted = dict(ANALYZE, resume_id=OTHER, job_id=OTHER,
+                      job_description=ANALYZE["job_description"] + main.PASTED_REQUIREMENTS_HEADING + "Swift, SwiftUI")
+        context = (USER, "rh", "jh")
+        with mock.patch.object(main, "_account_context", return_value=context), \
+             mock.patch.object(main.analysis_store, "load", return_value=None), \
+             mock.patch.object(main.analysis_store, "has_inferred_result", return_value=True), \
+             mock.patch.object(main.resume_analysis, "is_cached", return_value=False), \
+             mock.patch.object(main.subscriptions, "consume_optimization") as consume, \
+             mock.patch.object(main.resume_analysis, "optimize", return_value={"score_after": {}}), \
+             mock.patch.object(main.analysis_store, "save") as save:
+            body = self.client().post("/resume/optimize-v2", json=pasted).json()
+        consume.assert_not_called()
+        self.assertTrue(body["requirements_pasted"])
+        save.assert_called_once()
+
+        # Without an earlier result from the role's usual requirements, it counts
+        with mock.patch.object(main, "_account_context", return_value=context), \
+             mock.patch.object(main.analysis_store, "load", return_value=None), \
+             mock.patch.object(main.analysis_store, "has_inferred_result", return_value=False), \
+             mock.patch.object(main.resume_analysis, "is_cached", return_value=False), \
+             mock.patch.object(main.subscriptions, "consume_optimization", return_value=None) as consume, \
+             mock.patch.object(main.resume_analysis, "optimize", return_value={"score_after": {}}), \
+             mock.patch.object(main.analysis_store, "save"):
+            self.client().post("/resume/optimize-v2", json=pasted)
+        consume.assert_called_once_with(USER)
 
     def test_cached_result_is_free(self):
         with mock.patch.object(main, "verified_user_id", return_value=USER), \

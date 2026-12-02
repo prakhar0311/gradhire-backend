@@ -38,7 +38,7 @@ def owns_resume(user_id: str, resume_id: str) -> bool:
         return False
 
 
-def load(user_id: str, resume_id: str, job_id: str, resume_hash: str, job_hash: str, version: str) -> Optional[dict]:
+def _row(user_id: str, resume_id: str, job_id: str) -> Optional[dict]:
     client = get_supabase()
     if client is None or not (_valid_uuid(resume_id) and _valid_uuid(job_id)):
         return None
@@ -52,12 +52,32 @@ def load(user_id: str, resume_id: str, job_id: str, resume_hash: str, job_hash: 
     except Exception as e:
         logging.warning(f"Loading stored analysis failed: {type(e).__name__}")
         return None
-    if not rows:
+    return rows[0] if rows else None
+
+
+def load(user_id: str, resume_id: str, job_id: str, resume_hash: str, job_hash: str, version: str,
+         accept_pasted: bool = False) -> Optional[dict]:
+    """The stored result for this exact resume and job text. With
+    `accept_pasted`, a result made with requirements the user pasted is
+    returned for the job's own text too (the app doesn't keep the paste)."""
+    row = _row(user_id, resume_id, job_id)
+    if not row or row.get("resume_hash") != resume_hash or row.get("version") != version:
         return None
-    row = rows[0]
-    if row.get("resume_hash") != resume_hash or row.get("job_hash") != job_hash or row.get("version") != version:
+    payload = row.get("payload") or {}
+    if row.get("job_hash") != job_hash and not (accept_pasted and payload.get("requirements_pasted")):
         return None
     return row.get("payload")
+
+
+def has_inferred_result(user_id: str, resume_id: str, job_id: str, resume_hash: str, version: str) -> bool:
+    """Whether this resume's stored result for the job was tailored to the
+    role's usual requirements (the posting listed none) and not yet redone
+    with pasted ones: that redo is free."""
+    row = _row(user_id, resume_id, job_id)
+    if not row or row.get("resume_hash") != resume_hash or row.get("version") != version:
+        return False
+    payload = row.get("payload") or {}
+    return bool(payload.get("requirements_inferred")) and not payload.get("requirements_pasted")
 
 
 def save(user_id: str, resume_id: str, job_id: str, resume_hash: str, job_hash: str, version: str, payload: dict) -> None:

@@ -39,8 +39,8 @@ PREMIUM_REQUIRED = "premium_required"
 
 # Used only when the limits table can't be read
 DEFAULT_LIMITS = {
-    "free":    {"max_originals": 1, "max_versions": 3,  "optimizations": 5,   "optimization_period": "month",   "show_unlimited": False},
-    "premium": {"max_originals": 3, "max_versions": 10, "optimizations": 100, "optimization_period": "month",   "show_unlimited": True},
+    "free":    {"max_originals": 2, "max_versions": 6,  "optimizations": 5,   "optimization_period": "month",   "show_unlimited": False},
+    "premium": {"max_originals": 4, "max_versions": 10, "optimizations": 100, "optimization_period": "month",   "show_unlimited": True},
     "guest":   {"max_originals": 0, "max_versions": 0,  "optimizations": 1,   "optimization_period": "session", "show_unlimited": False},
 }
 
@@ -230,25 +230,63 @@ def mark_grace_notice_shown(user_id: str):
 # Monthly usage
 # -----------------------------------------------------
 
-def usage_used(user_id: str) -> int:
-    """This month's optimizations. Raises SubscriptionError(503) if they
-    can't be read, so the app keeps its last count instead of showing 0."""
+def _counter(premium: bool) -> str:
+    """Free and Premium optimizations are counted apart, so ones made on
+    Premium never use up the free allowance."""
+    return "premium_used" if premium else "optimizations_used"
+
+
+def usage_used(user_id: str, premium: bool) -> int:
+    """This month's optimizations on the given plan. Raises
+    SubscriptionError(503) if they can't be read, so the app keeps its last
+    count instead of showing 0."""
     client = get_supabase()
     if client is None:
         raise SubscriptionError(503, "Subscriptions aren't available right now.")
     try:
-        rows = client.table("monthly_usage").select("optimizations_used") \
+        rows = client.table("monthly_usage").select("optimizations_used,premium_used") \
             .eq("user_id", user_id).eq("month", usage_month()).limit(1).execute().data
     except Exception as e:
         logging.warning(f"Usage read failed: {type(e).__name__}")
         raise SubscriptionError(503, "We couldn't check your plan. Please try again.")
-    return int(rows[0]["optimizations_used"]) if rows else 0
+    return int(rows[0].get(_counter(premium)) or 0) if rows else 0
 
 
-def consume_optimization(user_id: str) -> Optional[str]:
-    """Uses one of this month's optimizations. Returns the month it was
-    counted in (for a refund), None when it couldn't be counted (failing
-    open). Raises 429 limit_reached when none are left."""
+def _limit_reached(plan: str, limit: int, used: int) -> SubscriptionError:
+    reset = resets_at()
+    if plan == "premium":
+        message = (f"You've reached this month's fair-use limit. It resets on "
+                   f"{reset.astimezone(IST).strftime('%-d %B')}.")
+    else:
+        message = (f"You've used your {limit} free optimizations this month. "
+                   f"Upgrade to Premium for unlimited, or wait until {reset.astimezone(IST).strftime('%-d %B')}.")
+    return SubscriptionError(429, message, LIMIT_REACHED, {
+        "limit": "fair_use" if plan == "premium" else "optimizations",
+        "plan": plan,
+        "is_premium": plan == "premium",
+        "used": used,
+        "max": limit,
+        "resets_at": _iso(reset),
+    })
+
+
+def check_optimization_left(user_id: str):
+    """Before the analysis: raises 429 limit_reached when none are left,
+    without using one (that happens when the rewrite runs). Fails open."""
+    try:
+        plan = current_plan(user_id)
+        limit = int(plan_limits().get(plan, DEFAULT_LIMITS[plan])["optimizations"])
+        used = usage_used(user_id, plan == "premium")
+    except SubscriptionError:
+        return
+    if used >= limit:
+        raise _limit_reached(plan, limit, used)
+
+
+def consume_optimization(user_id: str) -> Optional[dict]:
+    """Uses one of this month's optimizations on the user's current plan.
+    Returns what was counted (for a refund), None when it couldn't be counted
+    (failing open). Raises 429 limit_reached when none are left."""
     client = get_supabase()
     if client is None:
         return None
@@ -258,39 +296,29 @@ def consume_optimization(user_id: str) -> Optional[str]:
         return None
     limits = plan_limits().get(plan, DEFAULT_LIMITS[plan])
     limit = int(limits["optimizations"])
+    premium = plan == "premium"
     try:
-        rows = client.rpc("consume_optimization", {"p_user": user_id, "p_limit": limit}).execute().data
+        rows = client.rpc("consume_plan_optimization",
+                          {"p_user": user_id, "p_limit": limit, "p_premium": premium}).execute().data
     except Exception as e:
         logging.warning(f"Usage count failed: {type(e).__name__}")
         return None
     row = (rows or [{}])[0] if isinstance(rows, list) else (rows or {})
     if row.get("allowed"):
-        return row.get("period_month") or usage_month()
-
-    reset = resets_at()
-    if plan == "premium":
-        message = (f"You've reached this month's fair-use limit. It resets on "
-                   f"{reset.astimezone(IST).strftime('%-d %B')}.")
-    else:
-        message = (f"You've used your {limit} free optimizations this month. "
-                   f"Upgrade to Premium for unlimited, or wait until {reset.astimezone(IST).strftime('%-d %B')}.")
-    raise SubscriptionError(429, message, LIMIT_REACHED, {
-        "limit": "fair_use" if plan == "premium" else "optimizations",
-        "plan": plan,
-        "used": int(row.get("used_count") or limit),
-        "max": limit,
-        "resets_at": _iso(reset),
-    })
+        return {"month": row.get("period_month") or usage_month(), "premium": premium}
+    raise _limit_reached(plan, limit, int(row.get("used_count") or limit))
 
 
-def refund_optimization(user_id: str, month: Optional[str]):
-    if not month:
+def refund_optimization(user_id: str, charge: Optional[dict]):
+    """Gives back an optimization that delivered nothing (failed or left)."""
+    if not charge:
         return
     client = get_supabase()
     if client is None:
         return
     try:
-        client.rpc("refund_optimization", {"p_user": user_id, "p_month": month}).execute()
+        client.rpc("refund_plan_optimization",
+                   {"p_user": user_id, "p_month": charge["month"], "p_premium": charge["premium"]}).execute()
     except Exception as e:
         logging.warning(f"Usage refund failed: {type(e).__name__}")
 
@@ -323,7 +351,7 @@ def status(user_id: str) -> dict:
     plan = plan_of(row)
     limits = plan_limits()
     mine = limits.get(plan, DEFAULT_LIMITS[plan])
-    used = usage_used(user_id)
+    used = usage_used(user_id, plan == "premium")
     grace_active = in_grace(row)
 
     return {

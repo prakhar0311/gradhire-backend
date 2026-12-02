@@ -36,6 +36,19 @@ class JobRequirementsTests(unittest.TestCase):
                 read_job_keywords(IBM_SUMMARY)
         self.assertEqual(raised.exception.code, JOB_REQUIREMENTS_MISSING)
 
+    def test_no_requirements_uses_the_roles_usual_ones(self):
+        role = resume_analysis.role_line("iOS Developer Intern", "IBM", "full_time")
+        replies = [{"keywords": []}, {"keywords": [{"term": "Swift", "required": True},
+                                                   {"term": "Git", "required": False}]}]
+        with mock.patch.object(resume_analysis, "_chat_json", side_effect=replies) as chat:
+            keywords = read_job_keywords(IBM_SUMMARY, role)
+        self.assertEqual([k["name"] for k in keywords], ["Swift", "Git"])
+        self.assertTrue(all(k["inferred"] for k in keywords))
+        self.assertIn("iOS Developer Intern", chat.call_args.args[1])
+
+    def test_no_role_line_without_a_title(self):
+        self.assertIsNone(resume_analysis.role_line("  ", "IBM", None))
+
     def test_a_passing_ai_failure_is_retried(self):
         calls = []
 

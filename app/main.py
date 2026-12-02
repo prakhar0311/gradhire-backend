@@ -361,6 +361,22 @@ class AnalyzeRequest(BaseModel):
     # Signed-in users: the saved resume and the job, so the result is stored
     resume_id: Optional[str] = Field(None, max_length=36)
     job_id: Optional[str] = Field(None, max_length=36)
+    # When the job's summary lists no requirements, the resume is tailored to
+    # the role's usual ones, read from these
+    job_title: Optional[str] = Field(None, max_length=200)
+    job_company: Optional[str] = Field(None, max_length=200)
+    job_type: Optional[str] = Field(None, max_length=40)
+
+    def role(self) -> Optional[str]:
+        return resume_analysis.role_line(self.job_title, self.job_company, self.job_type)
+
+    def has_pasted_requirements(self) -> bool:
+        """The app adds requirements the user pasted under this heading."""
+        return PASTED_REQUIREMENTS_HEADING in self.job_description
+
+
+# Must match OptimizeResumeViewModel.jobText in the app
+PASTED_REQUIREMENTS_HEADING = "\n\nRequirements (from the full posting):\n"
 
 
 class ConfirmSkillsRequest(AnalyzeRequest):
@@ -993,6 +1009,27 @@ def _account_context(request: Request, body: AnalyzeRequest):
     )
 
 
+def _stored_result(context, body: AnalyzeRequest) -> Optional[dict]:
+    """A result made before for this resume and job (signed-in users)."""
+    if not context:
+        return None
+    return analysis_store.load(
+        context[0], body.resume_id, body.job_id, context[1], context[2], resume_analysis.ANALYSIS_VERSION,
+        # Reopening a job the user pasted requirements for shows that result
+        accept_pasted=not body.has_pasted_requirements(),
+    )
+
+
+def _free_redo(context, body: AnalyzeRequest) -> bool:
+    """Redoing a result made from the role's usual requirements with ones
+    the user pasted is free, once per resume and job."""
+    if not (context and body.has_pasted_requirements()):
+        return False
+    return analysis_store.has_inferred_result(
+        context[0], body.resume_id, body.job_id, context[1], resume_analysis.ANALYSIS_VERSION
+    )
+
+
 def _analysis_error(e: Exception):
     if isinstance(e, resume_analysis.AnalysisError):
         headers = {"X-Error-Code": e.code} if e.code else None
@@ -1005,33 +1042,27 @@ def _analysis_error(e: Exception):
 async def resume_analysis_endpoint(request: Request, body: AnalyzeRequest, background_tasks: BackgroundTasks):
 
     context = await run_in_threadpool(_account_context, request, body)
+    role = body.role()
 
-    if context:
-        stored = await run_in_threadpool(
-            analysis_store.load, context[0], body.resume_id, body.job_id,
-            context[1], context[2], resume_analysis.ANALYSIS_VERSION
-        )
-        if stored:
-            return {"analysis": {k: stored[k] for k in ("version", "keywords", "missing_skills", "score_before")},
-                    "result": stored}
+    stored = await run_in_threadpool(_stored_result, context, body)
+    if stored:
+        return {"analysis": {k: stored[k] for k in ("version", "keywords", "missing_skills", "score_before")},
+                "result": stored}
 
-    user_id, charged_month = None, None
-    if not resume_analysis.is_cached("analysis", body.resume_text, body.job_description):
-        # One optimization is charged once: here, not again for the rewrite
+    if not resume_analysis.is_cached("analysis", body.resume_text, body.job_description, role):
+        # Only checked here; the optimization is counted when the rewrite
+        # runs, so one that fails or is left half-way never counts
         user_id = context[0] if context else await run_in_threadpool(verified_user_id, request)
         enforce_ai_limits(request, user_id)
-        if user_id:
-            charged_month = await run_in_threadpool(subscriptions.consume_optimization, user_id)
+        if user_id and not await run_in_threadpool(_free_redo, context, body):
+            await run_in_threadpool(subscriptions.check_optimization_left, user_id)
 
     stored_structure = await run_in_threadpool(_stored_structure, context, body)
     try:
         analysis = await run_in_threadpool(
-            resume_analysis.analyze, body.resume_text, body.job_description, stored_structure
+            resume_analysis.analyze, body.resume_text, body.job_description, stored_structure, role
         )
     except Exception as e:
-        if user_id:
-            # Nothing was delivered, so it doesn't count
-            await run_in_threadpool(subscriptions.refund_optimization, user_id, charged_month)
         raise _analysis_error(e)
 
     _save_structure_later(background_tasks, context, body, analysis.get("_structure"), stored_structure)
@@ -1042,35 +1073,39 @@ async def resume_analysis_endpoint(request: Request, body: AnalyzeRequest, backg
 async def resume_optimize_v2(request: Request, body: AnalyzeRequest, background_tasks: BackgroundTasks):
 
     context = await run_in_threadpool(_account_context, request, body)
+    role = body.role()
 
-    if context:
-        stored = await run_in_threadpool(
-            analysis_store.load, context[0], body.resume_id, body.job_id,
-            context[1], context[2], resume_analysis.ANALYSIS_VERSION
-        )
-        if stored:
-            return stored
+    stored = await run_in_threadpool(_stored_result, context, body)
+    if stored:
+        return stored
 
-    # Charged in /resume/analysis; only a direct call (no analysis yet) counts here
-    user_id, charged_month = None, None
-    if not resume_analysis.is_cached("optimized", body.resume_text, body.job_description) \
-            and not resume_analysis.is_cached("analysis", body.resume_text, body.job_description):
+    # One optimization counts here, when the result is made
+    user_id, charge = None, None
+    if not resume_analysis.is_cached("optimized", body.resume_text, body.job_description, role):
         user_id = context[0] if context else await run_in_threadpool(verified_user_id, request)
-        enforce_ai_limits(request, user_id)
-        if user_id:
-            charged_month = await run_in_threadpool(subscriptions.consume_optimization, user_id)
+        if not resume_analysis.is_cached("analysis", body.resume_text, body.job_description, role):
+            enforce_ai_limits(request, user_id)  # a direct call, with no analysis first
+        if user_id and not await run_in_threadpool(_free_redo, context, body):
+            charge = await run_in_threadpool(subscriptions.consume_optimization, user_id)
 
     stored_structure = await run_in_threadpool(_stored_structure, context, body)
     try:
         result = await run_in_threadpool(
-            resume_analysis.optimize, body.resume_text, body.job_description, stored_structure
+            resume_analysis.optimize, body.resume_text, body.job_description, stored_structure, role
         )
     except Exception as e:
-        if user_id:
-            await run_in_threadpool(subscriptions.refund_optimization, user_id, charged_month)
+        # Nothing was delivered, so it doesn't count
+        await run_in_threadpool(subscriptions.refund_optimization, user_id, charge)
         raise _analysis_error(e)
 
+    if await request.is_disconnected():
+        # The app left (cancelled) before the result: it doesn't count
+        await run_in_threadpool(subscriptions.refund_optimization, user_id, charge)
+        return Response(status_code=499)
+
     public = resume_analysis.public_result(result)
+    if body.has_pasted_requirements():
+        public["requirements_pasted"] = True
     if context:
         background_tasks.add_task(
             analysis_store.save, context[0], body.resume_id, body.job_id,
@@ -1115,12 +1150,15 @@ async def resume_confirm_skills(request: Request, body: ConfirmSkillsRequest, ba
     stored_structure = await run_in_threadpool(_stored_structure, context, body)
     try:
         result = await run_in_threadpool(
-            resume_analysis.confirm_skills, body.resume_text, body.job_description, confirmed, stored_structure
+            resume_analysis.confirm_skills, body.resume_text, body.job_description, confirmed, stored_structure,
+            body.role()
         )
     except Exception as e:
         raise _analysis_error(e)
 
     public = resume_analysis.public_result(result)
+    if body.has_pasted_requirements():
+        public["requirements_pasted"] = True
     if context:
         background_tasks.add_task(
             analysis_store.save, context[0], body.resume_id, body.job_id,

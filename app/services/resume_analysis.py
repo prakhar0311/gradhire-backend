@@ -340,6 +340,15 @@ Mark required=false for anything under "nice to have", "preferred", "bonus", "pl
 
 Return JSON: {"keywords": [{"term": string, "required": boolean}]}"""
 
+# The posting's summary lists no requirements: the role's usual ones instead.
+# Only used for matching and emphasis; the rewrite never adds a skill the
+# resume doesn't already show.
+INFER_PROMPT = """A job posting's summary doesn't list its requirements. List what employers in India most commonly ask of an entry-level (fresher, 0-1 years) candidate for this exact role.
+Use the job title, company, job type and whatever the summary says. List 6 to 10 concrete skills, tools, technologies or qualifications, 1 to 4 words each (not soft-skill clichés, not the job title, not benefits).
+Mark required=false for ones that are usually only a plus.
+
+Return JSON: {"keywords": [{"term": string, "required": boolean}]}"""
+
 _NICE_TO_HAVE = re.compile(r"nice[\s-]to[\s-]have|preferred|bonus|good to have|is a plus|would be a plus|desirable", re.I)
 _SKILL_ORDER = list(SKILLS.keys())
 
@@ -396,7 +405,61 @@ def _canonical(term: str) -> str:
     return term.strip()
 
 
-def read_job_keywords(job_text: str) -> List[dict]:
+def role_line(title: Optional[str], company: Optional[str], job_type: Optional[str]) -> Optional[str]:
+    """What's known about the role besides the summary (None without a title)."""
+    title = re.sub(r"\s+", " ", title or "").strip()[:120]
+    if not title:
+        return None
+    lines = [f"Job title: {title}"]
+    company = re.sub(r"\s+", " ", company or "").strip()[:120]
+    if company:
+        lines.append(f"Company: {company}")
+    job_type = re.sub(r"[^a-z ]", " ", (job_type or "").lower()).strip()[:20]
+    if job_type:
+        lines.append(f"Job type: {job_type}")
+    lines.append("Level: entry level (fresher)")
+    return "\n".join(lines)
+
+
+def infer_role_keywords(job_text: str, role: str) -> List[dict]:
+    """The role's usual requirements, for a posting that lists none."""
+    key = "inferred:" + content_hash(ANALYSIS_VERSION, job_text, role)
+    cached = _cache_get(key)
+    if cached is not None:
+        return cached
+
+    user = f"{role}\n\nJob summary:\n{job_text[:MAX_JOB_CHARS]}"
+    try:
+        try:
+            parsed = _chat_json(INFER_PROMPT, user, 500)
+        except Exception:
+            parsed = _chat_json(INFER_PROMPT, user, 500)
+    except Exception as e:
+        logging.warning(f"Role requirements failed: {type(e).__name__}")
+        raise AnalysisError("We couldn't read this job. Please try again.")
+
+    keywords: Dict[str, dict] = {}
+    for entry in parsed.get("keywords") or []:
+        if not isinstance(entry, dict):
+            continue
+        term = re.sub(r"\s+", " ", str(entry.get("term") or "")).strip(" .,;:")
+        if not (2 <= len(term) <= 40) or len(term.split()) > 4:
+            continue
+        name = _canonical(term)
+        if name.lower() not in keywords:
+            keywords[name.lower()] = {"name": name, "required": bool(entry.get("required", True)),
+                                      "quote": "", "inferred": True}
+
+    result = sorted(keywords.values(), key=lambda k: (not k["required"],))[:MAX_KEYWORDS]
+    if not result:
+        raise AnalysisError("We couldn't read this job. Please try again.")
+    _cache_set(key, result, 6 * 3600)
+    return result
+
+
+def read_job_keywords(job_text: str, role: Optional[str] = None) -> List[dict]:
+    """The posting's requirements; with `role`, a posting that lists none
+    gets the role's usual ones (marked inferred)."""
     key = "keywords:" + content_hash(ANALYSIS_VERSION, job_text)
     cached = _cache_get(key)
     if cached is not None:
@@ -447,6 +510,8 @@ def read_job_keywords(job_text: str) -> List[dict]:
         logging.warning(f"Job keyword extraction failed: {type(e).__name__}")
 
     result = sorted(keywords.values(), key=lambda k: (not k["required"],))[:MAX_KEYWORDS]
+    if not result and role:
+        return infer_role_keywords(job_text, role)
     if not result:
         raise AnalysisError("This job's summary doesn't list its requirements, so there's nothing specific to "
                             "tailor your resume to.", JOB_REQUIREMENTS_MISSING)
@@ -946,7 +1011,8 @@ def _keyword_view(keywords: List[dict], presence: Dict[str, Optional[str]]) -> L
     ]
 
 
-def analyze(resume_text: str, job_text: str, structure: Optional[dict] = None) -> dict:
+def analyze(resume_text: str, job_text: str, structure: Optional[dict] = None,
+            role: Optional[str] = None) -> dict:
     """Job keywords, matched vs missing, and the original resume's score
     (for its one-page version). `structure` is the stored structure of a
     saved resume, so it isn't read again."""
@@ -955,10 +1021,10 @@ def analyze(resume_text: str, job_text: str, structure: Optional[dict] = None) -
     job_text = (job_text or "").strip()
     if len(resume_text) < 100:
         raise AnalysisError("Your resume text is too short to analyse. Upload it again.")
-    if len(job_text) < 60:
+    if len(job_text) < 60 and not role:
         raise AnalysisError("This job's description is too short to tailor your resume to.", JOB_REQUIREMENTS_MISSING)
 
-    key = "analysis:" + content_hash(ANALYSIS_VERSION, resume_text, job_text)  # both already stripped
+    key = "analysis:" + content_hash(ANALYSIS_VERSION, resume_text, job_text, role or "")  # both already stripped
     cached = _cache_get(key)
     if cached is not None:
         return cached
@@ -968,7 +1034,7 @@ def analyze(resume_text: str, job_text: str, structure: Optional[dict] = None) -
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         structure_future = pool.submit(read_structure, resume_text)
-        keywords_future = pool.submit(read_job_keywords, job_text)
+        keywords_future = pool.submit(read_job_keywords, job_text, role)
         structure = structure_future.result()
         keywords = keywords_future.result()
 
@@ -987,6 +1053,8 @@ def analyze(resume_text: str, job_text: str, structure: Optional[dict] = None) -
             for k in keywords if not presence.get(k["name"])
         ],
         "score_before": before,
+        # The posting listed no requirements; these are the role's usual ones
+        "requirements_inferred": any(k.get("inferred") for k in keywords),
         "_structure": structure,
         "_keywords": keywords,
         "_presence": presence,
@@ -1069,6 +1137,7 @@ def _result(analysis: dict, keywords: List[dict], presence: Dict[str, Optional[s
         },
         "score_before": before,
         "score_after": best_score,
+        "requirements_inferred": analysis["requirements_inferred"],
         "improved": best_score["total"] > before["total"],
         "passes": passes,
         "message": _message(before, best_score, missing_required),
@@ -1080,17 +1149,18 @@ def _result(analysis: dict, keywords: List[dict], presence: Dict[str, Optional[s
     }
 
 
-def optimize(resume_text: str, job_text: str, structure: Optional[dict] = None) -> dict:
+def optimize(resume_text: str, job_text: str, structure: Optional[dict] = None,
+             role: Optional[str] = None) -> dict:
     """The full result: before/after score (each for its one-page PDF),
     rewritten bullets and the optimized resume. At most two rewrite
     passes; a version that scores lower than the original is never kept."""
 
-    key = "optimized:" + content_hash(ANALYSIS_VERSION, resume_text.strip(), job_text.strip())
+    key = "optimized:" + content_hash(ANALYSIS_VERSION, resume_text.strip(), job_text.strip(), role or "")
     cached = _cache_get(key)
     if cached is not None:
         return cached
 
-    analysis = analyze(resume_text, job_text, structure)
+    analysis = analyze(resume_text, job_text, structure, role)
     structure = analysis["_structure"]
     keywords = analysis["_keywords"]
     presence = analysis["_presence"]
@@ -1178,7 +1248,7 @@ def _place_skill(resume: dict, section: str, index: int, skill: str, resume_text
 
 
 def confirm_skills(resume_text: str, job_text: str, confirmed: List[dict],
-                   structure: Optional[dict] = None) -> dict:
+                   structure: Optional[dict] = None, role: Optional[str] = None) -> dict:
     """Adds the skills the user confirmed (and, where they said where they
     used one, names it in one bullet there), then re-scores the same way.
     Nothing unconfirmed is added; the score can't go below the previous
@@ -1190,14 +1260,14 @@ def confirm_skills(resume_text: str, job_text: str, confirmed: List[dict],
         if name and name.lower() not in {n.lower() for n in names}:
             names.append(name)
 
-    key = "confirmed:" + content_hash(ANALYSIS_VERSION, resume_text.strip(), job_text.strip(),
+    key = "confirmed:" + content_hash(ANALYSIS_VERSION, resume_text.strip(), job_text.strip(), role or "",
                                        json.dumps(sorted(json.dumps(e, sort_keys=True) for e in confirmed)))
     cached = _cache_get(key)
     if cached is not None:
         return cached
 
-    base_result = optimize(resume_text, job_text, structure)
-    analysis = analyze(resume_text, job_text, structure)
+    base_result = optimize(resume_text, job_text, structure, role)
+    analysis = analyze(resume_text, job_text, structure, role)
     original = analysis["_structure"]
     keywords = analysis["_keywords"]
     job_names = {k["name"].lower(): k["name"] for k in keywords}
@@ -1249,9 +1319,9 @@ def confirm_skills(resume_text: str, job_text: str, confirmed: List[dict],
     return result
 
 
-def is_cached(kind: str, resume_text: str, job_text: str) -> bool:
+def is_cached(kind: str, resume_text: str, job_text: str, role: Optional[str] = None) -> bool:
     """kind: "analysis" or "optimized"; True when no AI call is needed."""
-    key = f"{kind}:" + content_hash(ANALYSIS_VERSION, resume_text.strip(), job_text.strip())
+    key = f"{kind}:" + content_hash(ANALYSIS_VERSION, resume_text.strip(), job_text.strip(), role or "")
     return _cache_get(key) is not None
 
 
