@@ -181,6 +181,58 @@ class ClassificationCapTests(unittest.TestCase):
         self.assertEqual(fresher_ai.DAILY_JOB_LIMIT, 500)
 
 
+class PlaceholderCapTests(unittest.TestCase):
+    """At most 2 rewritten bullets per resume carry a [placeholder]."""
+
+    def setUp(self):
+        self.bullets = ra.all_bullets(STRUCTURE)
+        self.items = ra._item_texts(STRUCTURE)
+
+    def cap(self, accepted):
+        return ra._cap_placeholders(accepted, self.bullets, RESUME_TEXT, [], self.items, [])
+
+    def test_only_the_first_two_keep_their_placeholder(self):
+        result = self.cap({
+            0: "Built REST APIs in Python, used by [N] teams",
+            1: "Wrote SQL queries, saving [X] hours a week",
+            2: "Built a tracker in Python, used by [N] students",
+        })
+        self.assertEqual(result[0], "Built REST APIs in Python, used by [N] teams")
+        self.assertEqual(result[1], "Wrote SQL queries, saving [X] hours a week")
+        # The third loses its placeholder but keeps the stronger verb
+        self.assertEqual(result[2], "Built a tracker in Python")
+        self.assertEqual(sum(1 for t in result.values() if ra._PLACEHOLDER.search(t)), 2)
+
+    def test_a_bullet_that_was_only_its_placeholder_is_dropped(self):
+        result = self.cap({
+            0: "Built REST APIs in Python, used by [N] teams",
+            1: "Wrote SQL queries, saving [X] hours a week",
+            2: "Made a tracker in Python, used by [N] students",  # without it: unchanged
+        })
+        self.assertNotIn(2, result)
+
+    def test_bullets_without_placeholders_are_untouched(self):
+        accepted = {0: "Built REST APIs in Python and FastAPI", 2: "Built a tracker in Python"}
+        self.assertEqual(self.cap(accepted), accepted)
+
+    def test_the_cap_applies_to_the_rewrite_itself(self):
+        reply = {"bullets": [
+            {"index": 0, "text": "Built REST APIs in Python, used by [N] teams"},
+            {"index": 1, "text": "Wrote SQL queries, saving [X] hours a week"},
+            {"index": 2, "text": "Built a tracker in Python, used by [N] students"},
+        ]}
+        with mock.patch.object(ra, "_chat_json", return_value=reply), \
+             mock.patch.object(ra, "_helps", return_value=True):
+            result = ra._rewrite_once(STRUCTURE, RESUME_TEXT, [], {}, "focus", "", "model")
+        placeholders = [t for t in result["accepted"].values() if ra._PLACEHOLDER.search(t)]
+        self.assertEqual(len(placeholders), 2)
+
+    def test_the_limit_is_configurable(self):
+        with mock.patch.object(ra.ai_config, "MAX_PLACEHOLDERS_PER_RESUME", 0):
+            result = self.cap({0: "Built REST APIs in Python, used by [N] teams"})
+        self.assertFalse(any(ra._PLACEHOLDER.search(t) for t in result.values()))
+
+
 class RetiredEndpointTests(unittest.TestCase):
 
     def test_old_optimize_is_gone_and_calls_no_ai(self):

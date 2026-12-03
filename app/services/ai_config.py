@@ -55,3 +55,6 @@ FRESHER_DAILY_JOB_LIMIT = int(_number("FRESHER_DAILY_JOB_LIMIT", 500))
 # on the resume (out of at least REWRITE_SKIP_MIN_REQUIRED); not counted
 REWRITE_SKIP_BELOW_SHARE = _number("REWRITE_SKIP_BELOW_SHARE", 0.25)
 REWRITE_SKIP_MIN_REQUIRED = int(_number("REWRITE_SKIP_MIN_REQUIRED", 4))
+
+# Most rewritten bullets that may carry a [placeholder] result per resume
+MAX_PLACEHOLDERS_PER_RESUME = int(_number("MAX_PLACEHOLDERS_PER_RESUME", 2))

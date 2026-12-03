@@ -49,6 +49,8 @@ USD_TO_INR = 95
 
 CALLS = []
 ATTEMPTS = []
+REJECTED = []      # (original, rewrite, reason) for each bullet the honesty checks refused
+UNHELPFUL = [0]    # rewrites dropped as not better than the original (a synonym swap)
 
 
 def _cost(call: dict) -> float:
@@ -102,12 +104,37 @@ def _recording_rewrite_once(*args, **kwargs):
 
 ra._rewrite_once = _recording_rewrite_once
 
+_real_check = ra._check_new_text
+
+
+def _recording_check(text, original, *args, **kwargs):
+    problem = _real_check(text, original, *args, **kwargs)
+    if problem and original:  # bullets only, not the summary
+        REJECTED.append({"original": original, "rewrite": text, "reason": problem})
+    return problem
+
+
+ra._check_new_text = _recording_check
+
+_real_helps = ra._helps
+
+
+def _recording_helps(*args, **kwargs):
+    helps = _real_helps(*args, **kwargs)
+    if not helps:
+        UNHELPFUL[0] += 1
+    return helps
+
+
+ra._helps = _recording_helps
+
 
 def _take():
-    global CALLS, ATTEMPTS
-    calls, attempts = CALLS, ATTEMPTS
-    CALLS, ATTEMPTS = [], []
-    return calls, attempts
+    global CALLS, ATTEMPTS, REJECTED
+    calls, attempts, rejected, unhelpful = CALLS, ATTEMPTS, REJECTED, UNHELPFUL[0]
+    CALLS, ATTEMPTS, REJECTED = [], [], []
+    UNHELPFUL[0] = 0
+    return calls, attempts, rejected, unhelpful
 
 
 def _forget_results():
@@ -162,7 +189,7 @@ def run_model(model: str, case: dict, resume_text: str, structure: dict, role) -
         error = None
     except Exception as e:
         result, error = None, f"{type(e).__name__}: {getattr(e, 'message', str(e))}"
-    calls, attempts = _take()
+    calls, attempts, rejected, unhelpful = _take()
 
     bullets = []
     if result:
@@ -185,7 +212,10 @@ def run_model(model: str, case: dict, resume_text: str, structure: dict, role) -
         "requirements_inferred": bool(result and result.get("requirements_inferred")),
         "missing_skills": [m["name"] for m in result["missing_skills"]] if result else [],
         "attempts": attempts,
+        "rejected_examples": rejected,
+        "unhelpful": unhelpful,
         "accepted_shown": len(bullets),
+        "placeholders": sum(1 for b in bullets if ra._PLACEHOLDER.search(b["improved"])),
         "accepted_total": sum(a["accepted"] for a in attempts),
         "rejected_total": sum(a["rejected"] for a in attempts),
         "rewrite_calls": sum(1 for c in calls if c["kind"] == "rewrite"),
@@ -213,7 +243,7 @@ def run(cases_path: str, models: list, only: list) -> dict:
             shared_error = None
         except Exception as e:
             shared_error = f"{type(e).__name__}: {getattr(e, 'message', str(e))}"
-        shared_calls, _ = _take()
+        shared_calls = _take()[0]
         shared_usd = sum(c["usd"] for c in shared_calls)
 
         runs = []
@@ -270,6 +300,7 @@ def _version_html(label: str, run: dict, shared_usd: float) -> str:
         <div><dt>Rewrite calls</dt><dd>{run["rewrite_calls"]}</dd></div>
         <div><dt>Honesty checks</dt><dd>{run["accepted_total"]} accepted · {run["rejected_total"]} rejected</dd></div>
         <div><dt>Bullets changed</dt><dd>{run["accepted_shown"]}{f' · <span class="warn">{flagged} flagged</span>' if flagged else ''}</dd></div>
+        <div><dt>With a [placeholder]</dt><dd>{run.get("placeholders", 0)}</dd></div>
         <div><dt>Cost (this model)</dt><dd>{_money(run["usd"])}</dd></div>
         <div><dt>Whole optimization</dt><dd>{_money(run["usd"] + shared_usd)}</dd></div>
         <div><dt>Time</dt><dd>{run["seconds"]} s</dd></div>
@@ -379,15 +410,20 @@ def main():
     parser.add_argument("--models", nargs="+", default=["gpt-4o", "gpt-4o-mini"])
     parser.add_argument("--cases", nargs="*", default=[], help="case ids (default: all)")
     parser.add_argument("--cases-file", default=os.path.join(ROOT, "scripts", "eval_cases.json"))
+    parser.add_argument("--prompt-file", help="try another rewrite prompt (default: the one in resume_analysis.py)")
+    parser.add_argument("--label", default="", help="added to the report's file name")
     args = parser.parse_args()
 
     if not os.getenv("OPENAI_API_KEY"):
         sys.exit("OPENAI_API_KEY is missing (.env).")
 
+    if args.prompt_file:
+        ra.REWRITE_PROMPT = open(args.prompt_file).read().strip()
+        print(f"Rewrite prompt: {args.prompt_file}")
     report = run(args.cases_file, args.models, args.cases)
     out_dir = os.path.join(ROOT, "scripts", "reports")
     os.makedirs(out_dir, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d-%H%M")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M") + (f"-{args.label}" if args.label else "")
     html_path = os.path.join(out_dir, f"rewrite-eval-{stamp}.html")
     write_html(report, html_path)
     with open(os.path.join(out_dir, f"rewrite-eval-{stamp}.json"), "w") as f:

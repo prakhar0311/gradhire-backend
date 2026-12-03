@@ -739,15 +739,31 @@ REWRITE_PROMPT = """You improve the bullets of THIS person's resume for THIS job
 - No buzzwords ("results-driven", "passionate", "synergy", "dynamic", "proven track record", "cutting-edge").
 - Leave out bullets you can't improve honestly.
 
+The most common mistake, which is always rejected: ending a bullet with a benefit clause the resume doesn't state, such as ", enhancing stability", ", ensuring accuracy", ", improving user experience", ", providing insights", ", revealing trends", ", aiding planning", ", facilitating analysis", ", contributing to strategy", ", fostering collaboration". Never add one. A result clause is allowed only when its result is a placeholder in square brackets, e.g. ", cutting report time by [X%]". Keep placeholders short: [X%], [N], [X hours].
+
+Each rewrite must do at least one of these, or be left out:
+  1. Replace a weak or vague verb (worked on, helped, did, made, was responsible for) with an accurate stronger one.
+  2. Name a job keyword the person has, in the bullet of the job or project where the resume shows they used it.
+  3. Add one short placeholder result.
+Leave out a bullet that is already strong (clear action verb, specific, has a real number) unless you can name a job keyword in it. Never return a bullet unchanged or with only punctuation or a synonym changed.
+
 Good rewrites (same meaning, stronger and clearer):
   "Worked on Python scripts for the team" -> "Wrote Python scripts for the team"
   "Did testing of the application" -> "Tested the application before each release" ONLY if the resume says so; otherwise "Tested the application"
   "Made a website for the college club" -> "Built a website for the college club, used by [N] members"
+  "Was responsible for the attendance sheet in Excel" -> "Maintained the attendance sheet in Excel for [N] students"
   "Helped with tasks given by the manager" -> leave out (nothing honest to add)
-Rejected rewrites (they add purposes or results the resume doesn't state):
+  "Cut API response time from 800 ms to 200 ms" -> leave out (already strong)
+Rejected rewrites (they add purposes, results or details the resume doesn't state):
   "Wrote Python scripts to automate team reporting"   (adds "to automate reporting")
   "Tested the application, ensuring high quality"     (adds "ensuring high quality")
+  "Built a dashboard in Tableau, providing insights for managers"   (adds "providing insights")
+  "Handled customer emails, improving customer satisfaction"        (adds a result; use ", answering [N] emails a day" instead)
 Also list "skills_to_list": job keywords from the given list that the person demonstrably has but that are missing from their skills section.
+
+Before answering, check every bullet you return:
+  - If it ends with a comma and a clause starting with an -ing word (enhancing, ensuring, improving, supporting, facilitating, providing, contributing, fostering, aiding, increasing...) and that clause has no [placeholder], delete the clause.
+  - If what is left is the original apart from a synonym or punctuation, leave the bullet out.
 
 Return JSON: {"bullets": [{"index": integer, "text": string}], "skills_to_list": [string]}"""
 
@@ -914,6 +930,8 @@ def _rewrite_once(structure: dict, resume_text: str, keywords: List[dict], prese
         else:
             accepted[index] = text
 
+    accepted = _cap_placeholders(accepted, bullets, resume_text, missing, items, keywords)
+
     summary = _clean_line(parsed.get("summary"))
     first_line = next((l.strip() for l in resume_text.splitlines() if l.strip()), "")
     if summary and (
@@ -933,6 +951,31 @@ def _rewrite_once(structure: dict, resume_text: str, keywords: List[dict], prese
 
     return {"accepted": accepted, "rejected": rejected, "summary": summary,
             "skills_to_list": skills_to_list, "submitted": len(parsed["bullets"])}
+
+
+def _cap_placeholders(accepted: Dict[int, str], bullets: List[dict], resume_text: str, missing: List[dict],
+                      items: Dict[Tuple[str, int], str], keywords: List[dict]) -> Dict[int, str]:
+    """At most ai_config.MAX_PLACEHOLDERS_PER_RESUME bullets with a
+    [placeholder]: the first ones in resume order (jobs before projects) keep
+    theirs. The others lose the placeholder clause and stay only if what's
+    left still passes every honesty check and is still an improvement."""
+    capped: Dict[int, str] = {}
+    kept = 0
+    for index in sorted(accepted):
+        text = accepted[index]
+        if _PLACEHOLDER.search(text):
+            if kept < ai_config.MAX_PLACEHOLDERS_PER_RESUME:
+                kept += 1
+            else:
+                entry = bullets[index]
+                text = _without_placeholders(text).strip()
+                if (_PLACEHOLDER.search(text)
+                        or _check_new_text(text, entry["text"], resume_text, missing,
+                                           items.get((entry["section"], entry["item"]), ""))
+                        or not _helps(text, entry["text"], keywords)):
+                    continue
+        capped[index] = text
+    return capped
 
 
 def _rewrite(structure: dict, resume_text: str, keywords: List[dict], presence: Dict[str, Optional[str]],
