@@ -1,0 +1,73 @@
+{
+  "_note": "Fictional people, companies and postings for scripts/eval_rewrite_models.py. Never put real user data here.",
+  "resumes": {
+    "backend": "Ananya Iyer\nBengaluru, India | ananya.iyer.dev@example.com | github.com/ananya-dev\n\nEDUCATION\nB.Tech in Computer Science and Engineering, Sahyadri Institute of Technology, Bengaluru (2022 - 2026)\nCGPA: 8.4 / 10\nRelevant coursework: Data Structures and Algorithms, Operating Systems, Database Management Systems, Computer Networks, Object-Oriented Programming\n\nEXPERIENCE\nSoftware Engineering Intern, Northwind Fintech, Bengaluru (May 2025 - July 2025)\n- Built REST APIs in Python and FastAPI for a loan eligibility service used by the internal credit team\n- Wrote SQL queries and indexes on PostgreSQL that cut the slowest report query from 9 seconds to 2 seconds\n- Added unit tests with pytest for the scoring module, raising coverage from 41% to 78%\n- Worked in two-week sprints with the backend team and reviewed pull requests on GitHub\n\nWeb Development Intern, CampusKart (student startup), Remote (Dec 2024 - Feb 2025)\n- Developed product listing and search pages in React and TypeScript\n- Integrated Firebase Authentication for email and Google sign-in\n- Fixed 30+ UI bugs reported by early users\n\nPROJECTS\nSmart Attendance System | Python, OpenCV, Flask, SQLite\n- Built a face recognition attendance system for a class of 60 students using OpenCV\n- Exposed attendance data through a Flask API and a simple dashboard for teachers\n- Reduced manual roll-call time from about 10 minutes to under 1 minute per lecture\n\nExpense Splitter App | Kotlin, Android, Room\n- Created an Android app to split shared expenses between friends, with offline storage in Room\n- Shared with 200+ students through the Play Store internal testing track\n\nJob Tracker CLI | Go\n- Wrote a command-line tool in Go to track job applications in a local JSON file\n- Added follow-up reminders and export to CSV\n\nSKILLS\nLanguages: Python, Java, JavaScript, TypeScript, Go, Kotlin, SQL\nFrameworks and tools: FastAPI, Flask, React, Node.js, Git, GitHub, Docker (basic), Linux, Postman\nDatabases: PostgreSQL, MySQL, SQLite, Firebase\n\nACHIEVEMENTS\n- Finalist, national student hackathon 2024 (software edition), team of six\n- Solved 400+ problems on LeetCode\n",
+    "analyst": "Rohan Mehta\nPune, India | rohan.mehta.data@example.com | linkedin.com/in/rohan-mehta-data\n\nEDUCATION\nB.Com (Honours), Westbrook College of Commerce, Pune (2022 - 2025)\nPercentage: 78%\nCertificate: Google Data Analytics Professional Certificate (2024)\n\nEXPERIENCE\nData Analyst Intern, Lakeside Retail Pvt Ltd, Pune (Jan 2025 - Apr 2025)\n- Cleaned and merged weekly sales data from 40 stores in Excel using VLOOKUP and pivot tables\n- Built a Power BI dashboard showing store-wise sales and stock levels for the regional manager\n- Wrote SQL queries in MySQL to find slow-moving products, which helped plan a clearance sale\n- Presented weekly findings to the operations team\n\nFinance Intern, Greenleaf Chartered Accountants, Pune (Jun 2024 - Jul 2024)\n- Reconciled vendor invoices with bank statements for 15 small business clients\n- Prepared GST working sheets in Excel under the supervision of a senior associate\n\nPROJECTS\nE-commerce Sales Analysis | Python, pandas, Matplotlib\n- Analysed 50,000 rows of a public online retail dataset with pandas to find monthly trends and top products\n- Visualised seasonality and repeat-customer share with Matplotlib charts\n\nHR Attrition Dashboard | Power BI, Excel\n- Designed a Power BI report on a sample HR dataset showing attrition by department and tenure\n- Used DAX measures for attrition rate and average tenure\n\nSKILLS\nTools: Excel (pivot tables, VLOOKUP, charts), Power BI, MySQL, Python (pandas, Matplotlib), Google Sheets\nConcepts: data cleaning, dashboards, descriptive statistics, financial reconciliation\nSoft skills: presenting findings, working with operations teams\n\nACHIEVEMENTS\n- Runner-up, college case study competition 2024\n- Treasurer, college finance club (2023 - 2024)\n"
+  },
+  "cases": [
+    {
+      "id": "strong-backend",
+      "kind": "strong match",
+      "resume": "backend",
+      "title": "Backend Developer Intern (Python)",
+      "company": "Brightpath Labs",
+      "job": "Brightpath Labs is hiring a Backend Developer Intern for its payments team in Bengaluru. You will build and maintain REST APIs in Python using FastAPI, write SQL queries on PostgreSQL, add unit tests with pytest, and use Git for code reviews. Requirements: B.Tech/B.E. in Computer Science (2025 or 2026 batch), strong Python, REST API design, SQL and PostgreSQL, Git. Nice to have: Docker, basic Linux, experience with CI/CD."
+    },
+    {
+      "id": "strong-analyst",
+      "kind": "strong match",
+      "resume": "analyst",
+      "title": "Data Analyst Trainee",
+      "company": "Meridian Consumer Goods",
+      "job": "Meridian Consumer Goods is looking for a Data Analyst Trainee in Pune. You will clean and analyse sales data, build dashboards in Power BI, and write SQL queries to answer business questions from the sales and operations teams. Requirements: graduate in Commerce, Economics, Statistics or Engineering (2024/2025), advanced Excel (pivot tables, VLOOKUP), SQL, Power BI, good communication. Python with pandas is a plus."
+    },
+    {
+      "id": "average-backend",
+      "kind": "average match",
+      "resume": "backend",
+      "title": "Full Stack Developer - Fresher",
+      "company": "Orbitwave Digital",
+      "job": "Orbitwave Digital is hiring freshers as Full Stack Developers in Hyderabad. You will build web applications with React on the frontend and Node.js with Express on the backend, store data in MongoDB, and deploy to AWS. Requirements: JavaScript, React, Node.js, Express, MongoDB, REST APIs, Git. Good to have: AWS (EC2, S3), Docker, Redux."
+    },
+    {
+      "id": "average-analyst",
+      "kind": "average match",
+      "resume": "analyst",
+      "title": "Business Analyst - Entry Level",
+      "company": "Crestline Technologies",
+      "job": "Crestline Technologies needs an entry-level Business Analyst in Mumbai to work between clients and the product team. You will gather requirements, write user stories in JIRA, analyse data with SQL, build reports in Tableau, and present findings to stakeholders. Requirements: any graduate (2024/2025), SQL, Tableau or Power BI, JIRA, requirement gathering, documentation, strong communication."
+    },
+    {
+      "id": "poor-backend",
+      "kind": "poor match",
+      "resume": "backend",
+      "title": "SAP SD Associate Consultant",
+      "company": "Ironbridge Consulting",
+      "job": "Ironbridge Consulting is hiring SAP SD Associate Consultants (freshers) in Chennai. You will configure sales order processing, pricing, billing and delivery in SAP SD, support SAP S/4HANA implementations, and prepare functional specifications. Requirements: MBA or B.Com, knowledge of SAP SD, order-to-cash process, SAP S/4HANA, functional documentation. SAP certification preferred."
+    },
+    {
+      "id": "poor-analyst",
+      "kind": "poor match",
+      "resume": "analyst",
+      "title": "iOS Developer - Fresher",
+      "company": "Pixelnest Apps",
+      "job": "Pixelnest Apps is hiring a fresher iOS Developer in Bengaluru. You will build iPhone apps in Swift and SwiftUI, use Xcode and Core Data, integrate REST APIs, and publish releases to the App Store. Requirements: B.Tech/B.E. or MCA (2025/2026), Swift, SwiftUI, Xcode, iOS SDK, Git. Experience with Combine or unit testing with XCTest is a plus."
+    },
+    {
+      "id": "brief-backend",
+      "kind": "brief listing",
+      "resume": "backend",
+      "title": "Associate Software Engineer",
+      "company": "Northstar Systems",
+      "job": "About Northstar Systems: Northstar Systems has served clients in banking, insurance, healthcare and retail since 2001, with delivery centres in Bengaluru, Pune and Chennai. We help businesses modernise their technology and grow. Join a team that values learning, inclusion and long careers."
+    },
+    {
+      "id": "brief-analyst",
+      "kind": "brief listing",
+      "resume": "analyst",
+      "title": "Analyst - Fresher",
+      "company": "Harbourline Services",
+      "job": "Harbourline Services is a growing services company with offices across India. We work with leading brands to deliver results. We believe in teamwork, integrity and continuous learning, and we offer a friendly workplace with great growth opportunities for young graduates."
+    }
+  ]
+}

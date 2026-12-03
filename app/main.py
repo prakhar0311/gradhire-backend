@@ -27,7 +27,6 @@ import threading
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 
-from app.services.ai_optimizer import optimize_resume_ai, resume_to_text
 from app.services.jobs import (
     fetch_jobs,
     compute_match_score,
@@ -46,7 +45,7 @@ from app.services.supabase_client import check_connection, get_supabase
 from app.services.account import delete_account, verify_user, AccountError
 from app.services.job_store import save_served_jobs, ensure_job, JobStoreError
 from app.services.match_store import save_matches, load_resume_for_matching, MatchStoreError
-from app.services import resume_analysis, analysis_store, subscriptions
+from app.services import resume_analysis, analysis_store, subscriptions, ai_config
 from app.services.subscriptions import SubscriptionError
 
 
@@ -292,11 +291,6 @@ def enforce_ai_limits(request: Request, user_id: Optional[str] = None):
     ])
 
 
-def enforce_ip_ai_limits(request: Request):
-    """For dependencies: only the request, so no client-supplied user id."""
-    enforce_ai_limits(request)
-
-
 def verified_user_id(request: Request) -> Optional[str]:
     """The signed-in user's id from a valid Bearer token, else None."""
     auth_header = request.headers.get("authorization", "")
@@ -349,11 +343,6 @@ logging.basicConfig(level=logging.WARNING)
 # =====================================================
 # REQUEST MODELS
 # =====================================================
-
-class OptimizeRequest(BaseModel):
-    resume_text: str = Field(..., min_length=50)
-    job_description: str = Field(..., min_length=20)
-
 
 class AnalyzeRequest(BaseModel):
     resume_text: str = Field(..., min_length=1, max_length=30000)
@@ -921,48 +910,11 @@ async def new_grad_jobs(
 # RESUME OPTIMIZATION
 # =====================================================
 
-@app.post("/resume/optimize", dependencies=[Depends(enforce_ip_ai_limits)])
-async def optimize_resume(request: OptimizeRequest):
-
-    try:
-
-        # OpenAI's client is synchronous; keep it off the event loop
-        result = await run_in_threadpool(
-            optimize_resume_ai,
-            request.resume_text,
-            request.job_description
-        )
-
-        improved_bullets = []
-
-        for job in result.get("experience", []):
-
-            improved_bullets.extend(job.get("bullets", []))
-
-        optimized_resume = build_resume_data(result)
-
-        return {
-
-            "missing_skills": result.get("missing_skills", [])[:10],
-
-            "improved_bullets": improved_bullets[:5],
-
-            "ats_keywords": result.get("skills", [])[:10],
-
-            # The exact resume shown/scored/downloaded by the app
-            "optimized_resume": optimized_resume,
-
-            "optimized_resume_text": resume_to_text(optimized_resume)
-        }
-
-    except Exception as e:
-
-        logging.error(f"Optimize failed: {type(e).__name__}")
-
-        raise HTTPException(
-            status_code=500,
-            detail="Resume optimization failed"
-        )
+@app.post("/resume/optimize")
+async def optimize_resume_retired():
+    """Retired: only app 1.0 called it (2.0 and later use /resume/analysis
+    and /resume/optimize-v2). It no longer calls OpenAI."""
+    raise HTTPException(410, "This version of GradHire is no longer supported. Please update the app.")
 
 
 # =====================================================
@@ -972,7 +924,7 @@ async def optimize_resume(request: OptimizeRequest):
 # matched vs missing, the original's score) then /resume/optimize-v2
 # (rewritten bullets, the optimized resume and its score). Signed-in users'
 # results are stored per (resume, job) and reused while the text is the
-# same. /resume/optimize stays as it was for older app versions.
+# same. /resume/optimize (app 1.0) is retired.
 
 def _structure_hash(resume_text: str) -> str:
     return resume_analysis.content_hash("structure", resume_analysis.ANALYSIS_VERSION, resume_text.strip())
@@ -1047,7 +999,7 @@ async def resume_analysis_endpoint(request: Request, body: AnalyzeRequest, backg
     stored = await run_in_threadpool(_stored_result, context, body)
     if stored:
         return {"analysis": {k: stored[k] for k in ("version", "keywords", "missing_skills", "score_before")},
-                "result": stored}
+                "result": resume_analysis.public_result(stored)}
 
     if not resume_analysis.is_cached("analysis", body.resume_text, body.job_description, role):
         # Only checked here; the optimization is counted when the rewrite
@@ -1077,39 +1029,58 @@ async def resume_optimize_v2(request: Request, body: AnalyzeRequest, background_
 
     stored = await run_in_threadpool(_stored_result, context, body)
     if stored:
-        return stored
+        return resume_analysis.public_result(stored)
 
-    # One optimization counts here, when the result is made
-    user_id, charge = None, None
+    # One optimization counts here, when the result is made. The rewrite
+    # model follows the plan the server verified (never what the app says).
+    user_id, charge, plan = None, None, None
     if not resume_analysis.is_cached("optimized", body.resume_text, body.job_description, role):
         user_id = context[0] if context else await run_in_threadpool(verified_user_id, request)
         if not resume_analysis.is_cached("analysis", body.resume_text, body.job_description, role):
             enforce_ai_limits(request, user_id)  # a direct call, with no analysis first
         if user_id and not await run_in_threadpool(_free_redo, context, body):
             charge = await run_in_threadpool(subscriptions.consume_optimization, user_id)
+        if charge:
+            plan = "premium" if charge["premium"] else "free"
+        else:
+            plan = await run_in_threadpool(subscriptions.rewrite_plan, user_id)
+    model = ai_config.rewrite_model(plan or "free")
 
     stored_structure = await run_in_threadpool(_stored_structure, context, body)
     try:
         result = await run_in_threadpool(
-            resume_analysis.optimize, body.resume_text, body.job_description, stored_structure, role
+            resume_analysis.optimize, body.resume_text, body.job_description, stored_structure, role, model
         )
     except Exception as e:
         # Nothing was delivered, so it doesn't count
         await run_in_threadpool(subscriptions.refund_optimization, user_id, charge)
         raise _analysis_error(e)
 
+    if plan:
+        # A new optimization (not one cached in memory): which model it used
+        await run_in_threadpool(
+            subscriptions.record_optimization, user_id, plan, model,
+            result.get("passes", 0), bool(result.get("_rewrite_skipped")),
+        )
+
     if await request.is_disconnected():
         # The app left (cancelled) before the result: it doesn't count
         await run_in_threadpool(subscriptions.refund_optimization, user_id, charge)
         return Response(status_code=499)
 
+    if result.get("_rewrite_skipped"):
+        # A poor match gets the honest result without a rewrite: not counted
+        await run_in_threadpool(subscriptions.refund_optimization, user_id, charge)
+
     public = resume_analysis.public_result(result)
     if body.has_pasted_requirements():
         public["requirements_pasted"] = True
     if context:
+        # Stored with the re-score data (kept out of the response)
         background_tasks.add_task(
             analysis_store.save, context[0], body.resume_id, body.job_id,
-            context[1], context[2], resume_analysis.ANALYSIS_VERSION, public
+            context[1], context[2], resume_analysis.ANALYSIS_VERSION,
+            {**public, "_rescore": result.get("_rescore")}
         )
 
     return public
@@ -1148,10 +1119,12 @@ async def resume_confirm_skills(request: Request, body: ConfirmSkillsRequest, ba
         confirmed.append({"name": entry["name"][:40], "item": item})
 
     stored_structure = await run_in_threadpool(_stored_structure, context, body)
+    # After a server restart the stored result has what re-scoring needs
+    stored = await run_in_threadpool(_stored_result, context, body)
     try:
         result = await run_in_threadpool(
             resume_analysis.confirm_skills, body.resume_text, body.job_description, confirmed, stored_structure,
-            body.role()
+            body.role(), stored
         )
     except Exception as e:
         raise _analysis_error(e)
@@ -1160,9 +1133,11 @@ async def resume_confirm_skills(request: Request, body: ConfirmSkillsRequest, ba
     if body.has_pasted_requirements():
         public["requirements_pasted"] = True
     if context:
+        # Stored with the re-score data (kept out of the response)
         background_tasks.add_task(
             analysis_store.save, context[0], body.resume_id, body.job_id,
-            context[1], context[2], resume_analysis.ANALYSIS_VERSION, public
+            context[1], context[2], resume_analysis.ANALYSIS_VERSION,
+            {**public, "_rescore": result.get("_rescore")}
         )
     return public
 
@@ -1189,7 +1164,6 @@ async def score_resumes(request: ScoreRequest):
 
 @app.post("/resume/download", dependencies=[Depends(enforce_general_limits)])
 async def download_resume(
-    request: Request,
     file: UploadFile = File(...),
     job_description: str = Form(...),
     optimized_resume: Optional[str] = Form(None)
@@ -1211,8 +1185,8 @@ async def download_resume(
     if not resume_text:
         raise HTTPException(400, "Could not extract text from PDF")
 
-    # Prefer the resume the app already showed and scored; older app
-    # versions don't send it, so fall back to optimizing again.
+    # The resume the app already showed and scored. Only app 1.0 sent none
+    # (and had it optimized again here with OpenAI); that path is retired.
     provided = None
 
     if optimized_resume:
@@ -1223,20 +1197,12 @@ async def download_resume(
         except ValueError:
             logging.warning("Ignoring invalid optimized_resume payload")
 
-    # Only an older app (no optimized_resume) makes this endpoint call OpenAI
     if provided is None:
-        enforce_ai_limits(request)
+        raise HTTPException(410, "This version of GradHire is no longer supported. Please update the app.")
 
     try:
 
-        if provided is not None:
-            optimized = provided
-        else:
-            optimized = await run_in_threadpool(
-                optimize_resume_ai,
-                resume_text,
-                job_description
-            )
+        optimized = provided
 
         # The same one-page renderer as /resume/render
         pdf_bytes, report = await run_in_threadpool(render_resume, build_resume_data(optimized))

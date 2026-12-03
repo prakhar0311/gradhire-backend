@@ -7,7 +7,9 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Optional
 
+from app.services import ai_config
 from app.services.ai_optimizer import get_openai_client
+from app.services.supabase_client import get_supabase
 
 
 # =====================================================
@@ -22,7 +24,7 @@ from app.services.ai_optimizer import get_openai_client
 # is shown (an unclear job is never hidden just because the check is slow).
 
 CLASSIFICATION_VERSION = 1
-MODEL = "gpt-4o-mini"
+MODEL = ai_config.CLASSIFICATION_MODEL
 BATCH_SIZE = 10
 WAIT_SECONDS = 6.0
 MAX_CONCURRENT_CALLS = 4
@@ -31,8 +33,9 @@ DESCRIPTION_CHARS = 600
 # A "not for freshers" answer only hides a job when the model is this sure
 MIN_CONFIDENCE_TO_EXCLUDE = 0.6
 
-# Hard cap (~$1/day at gpt-4o-mini prices); beyond it jobs stay unclear
-DAILY_JOB_LIMIT = 20000
+# Safety cap on jobs classified per day (ai_config). Beyond it jobs stay
+# unclear (still shown) and a warning is logged.
+DAILY_JOB_LIMIT = ai_config.FRESHER_DAILY_JOB_LIMIT
 
 MEMORY_MAX = 20000
 
@@ -71,14 +74,38 @@ def _known(job_id: str) -> Optional[dict]:
 
 
 def _take_budget(count: int) -> int:
-    """How many of `count` jobs may still be classified today."""
+    """How many of `count` jobs may still be classified today (UTC). Counted
+    in Supabase, so a restart doesn't reset the cap; this server's own count
+    is the fallback while Supabase can't be reached."""
+    if count <= 0:
+        return 0
+    allowed = _take_stored_budget(count)
     today = time.strftime("%Y-%m-%d", time.gmtime())
     with _lock:
         if _day["date"] != today:
-            _day.update(date=today, count=0)
-        allowed = max(0, min(count, DAILY_JOB_LIMIT - _day["count"]))
+            _day.update(date=today, count=0, warned=False)
+        if allowed is None:
+            allowed = max(0, min(count, DAILY_JOB_LIMIT - _day["count"]))
         _day["count"] += allowed
-        return allowed
+        if allowed < count and not _day.get("warned"):
+            _day["warned"] = True
+            logging.warning(f"Fresher classification: daily cap of {DAILY_JOB_LIMIT} jobs reached; "
+                            "further unclear jobs stay unclassified until tomorrow (UTC)")
+    return allowed
+
+
+def _take_stored_budget(count: int) -> Optional[int]:
+    client = get_supabase()
+    if client is None:
+        return None
+    try:
+        allowed = client.rpc("take_ai_budget", {
+            "p_kind": "fresher_classification", "p_amount": count, "p_limit": DAILY_JOB_LIMIT,
+        }).execute().data
+        return max(0, min(count, int(allowed)))
+    except Exception as e:
+        logging.warning(f"Classification budget read failed: {type(e).__name__}")
+        return None
 
 
 # -----------------------------------------------------
@@ -183,7 +210,7 @@ async def classify(jobs: List[dict], wait: float = WAIT_SECONDS) -> Dict[str, di
         todo = [wanted[i] for i in missing if i not in _memory and i not in _in_flight]
         _in_flight.update(job["id"] for job in todo)
 
-    allowed = _take_budget(len(todo))
+    allowed = await asyncio.to_thread(_take_budget, len(todo)) if todo else 0
     if allowed < len(todo):
         with _lock:
             for job in todo[allowed:]:

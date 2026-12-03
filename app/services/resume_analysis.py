@@ -7,6 +7,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Optional, Tuple
 
+from app.services import ai_config
 from app.services.ai_optimizer import get_openai_client, resume_to_text
 from app.services.skills import SKILLS, extract_skills
 from app.services.resume_pdf import RenderError, fit_resume
@@ -35,10 +36,9 @@ from app.services.resume_pdf import RenderError, fit_resume
 # Nothing here falls back to sample or placeholder content.
 
 ANALYSIS_VERSION = "9"
-MODEL = "gpt-4o-mini"
-# Rewriting follows strict rules; this model is set separately so it can
-# be stronger than the one used for extraction and the rubric
-REWRITE_MODEL = "gpt-4o"
+# Models and cost limits: app/services/ai_config.py. The rewrite model
+# depends on the user's plan and is passed in by the caller.
+MODEL = ai_config.EXTRACTION_MODEL
 SEED = 7
 
 MAX_RESUME_CHARS = 12000
@@ -863,7 +863,7 @@ def _helps(text: str, original: str, keywords: List[dict]) -> bool:
 
 
 def _rewrite_once(structure: dict, resume_text: str, keywords: List[dict], presence: Dict[str, Optional[str]],
-                  focus: str, feedback: str) -> dict:
+                  focus: str, feedback: str, model: str) -> dict:
     bullets = all_bullets(structure)
     have = [k["name"] for k in keywords if presence.get(k["name"])]
     missing = [k for k in keywords if not presence.get(k["name"])]
@@ -888,7 +888,7 @@ def _rewrite_once(structure: dict, resume_text: str, keywords: List[dict], prese
         + f"\nFull resume (the only source of facts):\n{resume_text[:MAX_RESUME_CHARS]}\n\nBullets:\n{numbered}"
     )
 
-    parsed = _chat_json(REWRITE_PROMPT, user, 1800, REWRITE_MODEL)
+    parsed = _chat_json(REWRITE_PROMPT, user, 1800, model)
     if not isinstance(parsed.get("bullets"), list):
         raise ValueError("no bullets")
 
@@ -936,7 +936,7 @@ def _rewrite_once(structure: dict, resume_text: str, keywords: List[dict], prese
 
 
 def _rewrite(structure: dict, resume_text: str, keywords: List[dict], presence: Dict[str, Optional[str]],
-             focus: str) -> dict:
+             focus: str, model: str) -> dict:
     """One rewrite, retried once if the answer is malformed or mostly
     rejected. A malformed answer both times is an error; valid answers whose
     rewrites all failed the honesty checks give an empty rewrite."""
@@ -945,7 +945,7 @@ def _rewrite(structure: dict, resume_text: str, keywords: List[dict], presence: 
     best = None
     for _ in range(2):
         try:
-            result = _rewrite_once(structure, resume_text, keywords, presence, focus, feedback)
+            result = _rewrite_once(structure, resume_text, keywords, presence, focus, feedback, model)
         except Exception as e:
             feedback = "the answer was not the requested JSON"
             logging.warning(f"Rewrite attempt failed: {type(e).__name__}")
@@ -1150,10 +1150,12 @@ def _result(analysis: dict, keywords: List[dict], presence: Dict[str, Optional[s
 
 
 def optimize(resume_text: str, job_text: str, structure: Optional[dict] = None,
-             role: Optional[str] = None) -> dict:
+             role: Optional[str] = None, rewrite_model: Optional[str] = None) -> dict:
     """The full result: before/after score (each for its one-page PDF),
     rewritten bullets and the optimized resume. At most two rewrite
-    passes; a version that scores lower than the original is never kept."""
+    passes; a version that scores lower than the original is never kept.
+    `rewrite_model` comes from the user's plan (default: the free one)."""
+    rewrite_model = rewrite_model or ai_config.rewrite_model("free")
 
     key = "optimized:" + content_hash(ANALYSIS_VERSION, resume_text.strip(), job_text.strip(), role or "")
     cached = _cache_get(key)
@@ -1180,15 +1182,15 @@ def optimize(resume_text: str, job_text: str, structure: Optional[dict] = None,
     focus = "Strengthen each bullet and name the job keywords the person already has where they used them."
     passes = 0
     started = time.monotonic()
+    skipped = rewrite_not_worth_it(keywords, presence)
 
-    for _ in range(MAX_REWRITE_PASSES):
+    for _ in range(0 if skipped else MAX_REWRITE_PASSES):
         if passes and time.monotonic() - started > SECOND_PASS_BUDGET_SECONDS:
             break
         passes += 1
-        rewrite = _rewrite(structure, resume_text, keywords, presence, focus)
+        rewrite = _rewrite(structure, resume_text, keywords, presence, focus, rewrite_model)
         if not rewrite["accepted"]:
-            focus = "Use only plainer, stronger verbs and [X] placeholders for results; add nothing else."
-            continue
+            break  # nothing passed the honesty checks: another pass rarely does
         candidate = _list_shown_skills(_apply(structure, rewrite), keywords, presence)
         candidate_score = score_resume(fitted(candidate, keywords), keywords, job_text)
         candidate_score.pop("presence")
@@ -1208,8 +1210,53 @@ def optimize(resume_text: str, job_text: str, structure: Optional[dict] = None,
         result["message"] = ("We couldn't strengthen your bullets without adding things your resume doesn't say. "
                              + result["message"])
     result["_bullets_accepted"] = best_rewrite["accepted"] if best_rewrite else {}
+    # No rewrite was tried, so it isn't counted as an optimization
+    result["_rewrite_skipped"] = skipped
+    result["_rescore"] = _rescore_data(analysis, result)
     _cache_set(key, result, 3600)
     return result
+
+
+def rewrite_not_worth_it(keywords: List[dict], presence: Dict[str, Optional[str]]) -> bool:
+    """The posting's required skills are mostly ones the resume doesn't show."""
+    required = [k for k in keywords if k["required"] and not k.get("inferred")]
+    if len(required) < ai_config.REWRITE_SKIP_MIN_REQUIRED:
+        return False
+    shown = sum(1 for k in required if presence.get(k["name"]))
+    return shown / len(required) < ai_config.REWRITE_SKIP_BELOW_SHARE
+
+
+# Saved with the stored result (never sent to the app), so "Do you have these
+# skills?" can re-score after a server restart without redoing the whole
+# optimization: the job's keywords, where the resume shows them, and the
+# optimization the re-score builds on.
+_RESCORE_BASE = ("optimized_resume", "score_after", "bullets", "passes")
+
+
+def _rescore_data(analysis: dict, optimization: dict) -> dict:
+    return json.loads(json.dumps({
+        "keywords": analysis["_keywords"],
+        "presence": analysis["_presence"],
+        "base": {k: optimization[k] for k in _RESCORE_BASE},
+    }))
+
+
+def _from_stored(stored: Optional[dict], structure: Optional[dict]) -> Optional[Tuple[dict, dict]]:
+    """(optimization, analysis) rebuilt from a stored result, or None."""
+    rescore = (stored or {}).get("_rescore") or {}
+    keywords, presence, base = rescore.get("keywords"), rescore.get("presence"), rescore.get("base")
+    if not (structure and isinstance(keywords, list) and isinstance(presence, dict) and isinstance(base, dict)):
+        return None
+    if not all(k in base for k in _RESCORE_BASE) or "score_before" not in stored:
+        return None
+    analysis = {
+        "_structure": structure,
+        "_keywords": keywords,
+        "_presence": presence,
+        "score_before": stored["score_before"],
+        "requirements_inferred": bool(stored.get("requirements_inferred")),
+    }
+    return json.loads(json.dumps(base)), analysis
 
 
 # =====================================================
@@ -1230,7 +1277,7 @@ def _place_skill(resume: dict, section: str, index: int, skill: str, resume_text
     numbered = "\n".join(f"{i}. {b}" for i, b in enumerate(bullets))
     heading = items[index].get("title") or items[index].get("company") or ""
     try:
-        parsed = _chat_json(PLACE_SKILL_PROMPT, f"Skill: {skill}\nItem: {heading}\nBullets:\n{numbered}", 300, REWRITE_MODEL)
+        parsed = _chat_json(PLACE_SKILL_PROMPT, f"Skill: {skill}\nItem: {heading}\nBullets:\n{numbered}", 300, ai_config.rewrite_model("premium"))
         bullet_index = int(parsed.get("index"))
         text = _clean_line(parsed.get("text"))
     except Exception:
@@ -1248,7 +1295,8 @@ def _place_skill(resume: dict, section: str, index: int, skill: str, resume_text
 
 
 def confirm_skills(resume_text: str, job_text: str, confirmed: List[dict],
-                   structure: Optional[dict] = None, role: Optional[str] = None) -> dict:
+                   structure: Optional[dict] = None, role: Optional[str] = None,
+                   stored: Optional[dict] = None) -> dict:
     """Adds the skills the user confirmed (and, where they said where they
     used one, names it in one bullet there), then re-scores the same way.
     Nothing unconfirmed is added; the score can't go below the previous
@@ -1266,8 +1314,17 @@ def confirm_skills(resume_text: str, job_text: str, confirmed: List[dict],
     if cached is not None:
         return cached
 
-    base_result = optimize(resume_text, job_text, structure, role)
-    analysis = analyze(resume_text, job_text, structure, role)
+    # The stored result's re-score data, unless this optimization is still in
+    # memory: no AI calls for the analysis or a second optimization
+    reused = None
+    if not is_cached("optimized", resume_text, job_text, role):
+        reused = _from_stored(stored, structure)
+    if reused:
+        base_result, analysis = reused
+    else:
+        # Re-scoring is Premium, so a missing base is redone on Premium's model
+        base_result = optimize(resume_text, job_text, structure, role, ai_config.rewrite_model("premium"))
+        analysis = analyze(resume_text, job_text, structure, role)
     original = analysis["_structure"]
     keywords = analysis["_keywords"]
     job_names = {k["name"].lower(): k["name"] for k in keywords}
@@ -1315,6 +1372,7 @@ def confirm_skills(resume_text: str, job_text: str, confirmed: List[dict],
             bullets_view.append(dict(p, has_placeholder=False))
     result = _result(analysis, keywords, presence, original, resume, score, analysis["score_before"],
                      bullets_view, job_text, base_result["passes"], names)
+    result["_rescore"] = _rescore_data(analysis, base_result)
     _cache_set(key, result, 3600)
     return result
 

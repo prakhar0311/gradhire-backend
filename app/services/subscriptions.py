@@ -323,6 +323,36 @@ def refund_optimization(user_id: str, charge: Optional[dict]):
         logging.warning(f"Usage refund failed: {type(e).__name__}")
 
 
+def rewrite_plan(user_id: Optional[str]) -> str:
+    """"guest", "free" or "premium" for choosing the rewrite model, from the
+    server's own entitlement check. If it can't be read: "free" (the cheaper
+    model; the optimization itself still goes ahead)."""
+    if not user_id:
+        return "guest"
+    try:
+        return current_plan(user_id)
+    except SubscriptionError:
+        return "free"
+
+
+def record_optimization(user_id: Optional[str], plan: str, model: str, passes: int, skipped: bool):
+    """One row in optimization_log for cost tracking: plan and model only,
+    never resume content. A failure is only logged."""
+    client = get_supabase()
+    if client is None:
+        return
+    try:
+        client.table("optimization_log").insert({
+            "user_id": user_id,
+            "plan": plan,
+            "model": model[:60],
+            "passes": max(0, int(passes or 0)),
+            "rewrite_skipped": bool(skipped),
+        }).execute()
+    except Exception as e:
+        logging.warning(f"Optimization log failed: {type(e).__name__}")
+
+
 # -----------------------------------------------------
 # Status (what the app shows)
 # -----------------------------------------------------

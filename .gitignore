@@ -8,3 +8,6 @@ __pycache__/
 
 # macOS
 .DS_Store
+
+# Model comparison reports (scripts/eval_rewrite_models.py)
+scripts/reports/
